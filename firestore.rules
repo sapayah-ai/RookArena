@@ -1,0 +1,455 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened global helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function isGoogleSignIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function isAuthorizedGoogleUser() {
+      return isGoogleSignIn() && isVerifiedEmail();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string
+        && url.size() <= 500
+        && (url.size() == 0 || url.matches('^https://.*'));
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNullableTimestamp(val) {
+      return val == null || val is timestamp;
+    }
+
+    function isValidProvider(val) {
+      return val is string && val in [
+        'gemini', 'groq', 'openrouter', 'cerebras',
+        'openai', 'anthropic', 'xai', 'deepseek', 'custom'
+      ];
+    }
+
+    function isNullableProvider(val) {
+      return val == null || isValidProvider(val);
+    }
+
+    function isValidMatchStatus(val) {
+      return val is string && val in [
+        'waiting', 'running', 'paused', 'completed', 'aborted', 'error'
+      ];
+    }
+
+    function isValidErrorMeta(val) {
+      return val == null || (
+        val is map
+        && val.keys().hasAll(['kind', 'color', 'provider', 'model', 'isDailyQuota'])
+        && val.keys().hasOnly([
+          'kind', 'color', 'provider', 'model', 'quotaLimit',
+          'retryAfterMs', 'retryAt', 'isDailyQuota',
+          'fallbackAttempted', 'fallbackProvider', 'fallbackModel'
+        ])
+        && val.kind is string && val.kind.size() <= 40
+        && val.color is string && val.color in ['w', 'b']
+        && isValidProvider(val.provider)
+        && val.model is string && val.model.size() <= 160
+        && isNullableString(val.quotaLimit, 200)
+        && (val.retryAfterMs == null || (val.retryAfterMs is int && val.retryAfterMs >= 0))
+        && isNullableString(val.retryAt, 64)
+        && val.isDailyQuota is bool
+        && (!('fallbackAttempted' in val) || val.fallbackAttempted == null || val.fallbackAttempted is bool)
+        && (!('fallbackProvider' in val) || isNullableProvider(val.fallbackProvider))
+        && (!('fallbackModel' in val) || isNullableString(val.fallbackModel, 160))
+      );
+    }
+
+    // Validation Blueprint: UserProfile (/users/{uid})
+    function isValidUserProfile(data, uid) {
+      return data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == uid
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 2
+        && data.displayName.size() <= 60
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && (!('photoURL' in data) || isValidPhotoUrl(data.photoURL))
+        && data.createdAt is timestamp
+        && data.lastLoginAt is timestamp;
+    }
+
+    // Validation Blueprint: AIConnection (/users/{uid}/connections/{connectionId})
+    function isValidConnection(data, uid, connectionId) {
+      return data.id is string
+        && isValidId(data.id)
+        && data.id == connectionId
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == uid
+        && data.userId == request.auth.uid
+        && isValidProvider(data.provider)
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 60
+        && (!('baseUrl' in data) || isNullableString(data.baseUrl, 400))
+        && (!('defaultModel' in data) || isNullableString(data.defaultModel, 160))
+        && data.encryptedKey is string && data.encryptedKey.size() <= 4096
+        && data.iv is string && data.iv.size() <= 256
+        && data.authTag is string && data.authTag.size() <= 256
+        && data.keyHint is string && data.keyHint.size() >= 1 && data.keyHint.size() <= 32
+        && (!('lastTestedAt' in data) || isNullableTimestamp(data.lastTestedAt))
+        && data.lastTestStatus is string && data.lastTestStatus in ['ok', 'error', 'untested']
+        && (!('lastTestError' in data) || isNullableString(data.lastTestError, 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Match (/matches/{matchId})
+    function isValidMatch(data, matchId) {
+      return data.id is string
+        && isValidId(data.id)
+        && data.id == matchId
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 60
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 100
+        && data.isPublic is bool
+        && isValidMatchStatus(data.status)
+        && isNullableString(data.whiteConnectionId, 128)
+        && isValidProvider(data.whiteProvider)
+        && data.whiteModel is string && data.whiteModel.size() >= 2 && data.whiteModel.size() <= 160
+        && data.whiteLabel is string && data.whiteLabel.size() >= 1 && data.whiteLabel.size() <= 60
+        && isNullableString(data.whiteFallbackConnectionId, 128)
+        && isNullableProvider(data.whiteFallbackProvider)
+        && isNullableString(data.whiteFallbackModel, 160)
+        && isNullableString(data.whiteFallbackLabel, 60)
+        && isNullableString(data.blackConnectionId, 128)
+        && isValidProvider(data.blackProvider)
+        && data.blackModel is string && data.blackModel.size() >= 2 && data.blackModel.size() <= 160
+        && data.blackLabel is string && data.blackLabel.size() >= 1 && data.blackLabel.size() <= 60
+        && isNullableString(data.blackFallbackConnectionId, 128)
+        && isNullableProvider(data.blackFallbackProvider)
+        && isNullableString(data.blackFallbackModel, 160)
+        && isNullableString(data.blackFallbackLabel, 60)
+        && data.moveDelayMs is int && data.moveDelayMs >= 400 && data.moveDelayMs <= 15000
+        && data.maxPlies is int && data.maxPlies >= 20 && data.maxPlies <= 300
+        && data.currentFen is string && data.currentFen.size() >= 10 && data.currentFen.size() <= 200
+        && data.pgn is string && data.pgn.size() <= 20000
+        && data.turn is string && data.turn in ['w', 'b']
+        && data.moveCount is int && data.moveCount >= 0 && data.moveCount <= 305
+        && (data.result == null || (data.result is string && data.result in ['1-0', '0-1', '1/2-1/2']))
+        && isNullableString(data.resultReason, 300)
+        && isNullableString(data.errorMessage, 1000)
+        && isValidErrorMeta(data.errorMeta)
+        && isNullableTimestamp(data.startedAt)
+        && isNullableTimestamp(data.completedAt)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Move (/matches/{matchId}/moves/{moveId})
+    function isValidMove(data, matchId, moveId) {
+      return data.id is string
+        && isValidId(data.id)
+        && data.matchId is string
+        && isValidId(data.matchId)
+        && data.matchId == matchId
+        && isValidId(moveId)
+        && data.ply is int && data.ply >= 1 && data.ply <= 305
+        && data.color is string && data.color in ['w', 'b']
+        && data.san is string && data.san.size() >= 1 && data.san.size() <= 20
+        && data.uci is string && data.uci.size() >= 4 && data.uci.size() <= 10
+        && data.fromSq is string && data.fromSq.size() == 2
+        && data.toSq is string && data.toSq.size() == 2
+        && isNullableString(data.promotion, 1)
+        && data.fenAfter is string && data.fenAfter.size() >= 10 && data.fenAfter.size() <= 200
+        && isValidProvider(data.provider)
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 160
+        && data.latencyMs is int && data.latencyMs >= 0
+        && data.attempts is int && data.attempts >= 1 && data.attempts <= 10
+        && isNullableString(data.rationale, 500)
+        && data.createdAt is timestamp;
+    }
+
+    function matchDoc(matchId) {
+      return get(/databases/$(database)/documents/matches/$(matchId)).data;
+    }
+
+    function matchDocAfter(matchId) {
+      return getAfter(/databases/$(database)/documents/matches/$(matchId)).data;
+    }
+
+    // /users/{uid} — PII-isolated private profile documents (owner-only read/write, no list)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid) && isGoogleSignIn();
+      allow list: if false;
+
+      allow create: if isValidId(uid)
+        && isOwner(uid)
+        && isAuthorizedGoogleUser()
+        && isValidUserProfile(incoming(), uid)
+        && incoming().keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'lastLoginAt'])
+        && incoming().keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'lastLoginAt'])
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().lastLoginAt == request.time;
+
+      allow update: if isValidId(uid)
+        && isOwner(uid)
+        && isAuthorizedGoogleUser()
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName'])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt'])
+            && incoming().lastLoginAt == request.time
+          )
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'photoURL'])
+            && incoming().lastLoginAt == request.time
+          )
+        );
+
+      allow delete: if isValidId(uid)
+        && isOwner(uid)
+        && isAuthorizedGoogleUser();
+
+      // /users/{uid}/connections/{connectionId} — Owner-only encrypted AI keys & Custom Provider configs
+      match /connections/{connectionId} {
+        allow get: if isValidId(uid) && isValidId(connectionId) && isOwner(uid) && isAuthorizedGoogleUser();
+        allow list: if isOwner(uid) && isAuthorizedGoogleUser() && existing().userId == request.auth.uid;
+
+        allow create: if isValidId(uid)
+          && isValidId(connectionId)
+          && isOwner(uid)
+          && isAuthorizedGoogleUser()
+          && isValidConnection(incoming(), uid, connectionId)
+          && incoming().keys().hasAll([
+            'id', 'userId', 'provider', 'label', 'baseUrl', 'defaultModel',
+            'encryptedKey', 'iv', 'authTag', 'keyHint',
+            'lastTestedAt', 'lastTestStatus', 'lastTestError',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'id', 'userId', 'provider', 'label', 'baseUrl', 'defaultModel',
+            'encryptedKey', 'iv', 'authTag', 'keyHint',
+            'lastTestedAt', 'lastTestStatus', 'lastTestError',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(uid)
+          && isValidId(connectionId)
+          && isOwner(uid)
+          && isAuthorizedGoogleUser()
+          && isValidConnection(incoming(), uid, connectionId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().provider == existing().provider
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Rename label
+            incoming().diff(existing()).affectedKeys().hasOnly(['label', 'updatedAt'])
+            // Action 2: Update Custom Provider metadata (resets test status)
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'baseUrl', 'defaultModel',
+              'lastTestedAt', 'lastTestStatus', 'lastTestError', 'updatedAt'
+            ])
+            // Action 3: Rotate/clear encrypted API key (resets test status)
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'baseUrl', 'defaultModel',
+              'encryptedKey', 'iv', 'authTag', 'keyHint',
+              'lastTestedAt', 'lastTestStatus', 'lastTestError', 'updatedAt'
+            ])
+            // Action 4: Record connection test result
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastTestedAt', 'lastTestStatus', 'lastTestError', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(uid)
+          && isValidId(connectionId)
+          && isOwner(uid)
+          && isAuthorizedGoogleUser();
+      }
+    }
+
+    // /matches/{matchId} — Public spectators can read isPublic==true; only owner can mutate or read private matches
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId)
+        && (existing().isPublic == true || (isSignedIn() && existing().userId == request.auth.uid));
+
+      allow list: if existing().isPublic == true
+        || (isSignedIn() && existing().userId == request.auth.uid);
+
+      allow create: if isValidId(matchId)
+        && isAuthorizedGoogleUser()
+        && isValidMatch(incoming(), matchId)
+        && incoming().userId == request.auth.uid
+        && incoming().keys().hasAll([
+          'id', 'userId', 'ownerName', 'title', 'isPublic', 'status',
+          'whiteConnectionId', 'whiteProvider', 'whiteModel', 'whiteLabel',
+          'whiteFallbackConnectionId', 'whiteFallbackProvider', 'whiteFallbackModel', 'whiteFallbackLabel',
+          'blackConnectionId', 'blackProvider', 'blackModel', 'blackLabel',
+          'blackFallbackConnectionId', 'blackFallbackProvider', 'blackFallbackModel', 'blackFallbackLabel',
+          'moveDelayMs', 'maxPlies', 'currentFen', 'pgn', 'turn', 'moveCount',
+          'result', 'resultReason', 'errorMessage', 'errorMeta',
+          'startedAt', 'completedAt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'id', 'userId', 'ownerName', 'title', 'isPublic', 'status',
+          'whiteConnectionId', 'whiteProvider', 'whiteModel', 'whiteLabel',
+          'whiteFallbackConnectionId', 'whiteFallbackProvider', 'whiteFallbackModel', 'whiteFallbackLabel',
+          'blackConnectionId', 'blackProvider', 'blackModel', 'blackLabel',
+          'blackFallbackConnectionId', 'blackFallbackProvider', 'blackFallbackModel', 'blackFallbackLabel',
+          'moveDelayMs', 'maxPlies', 'currentFen', 'pgn', 'turn', 'moveCount',
+          'result', 'resultReason', 'errorMessage', 'errorMeta',
+          'startedAt', 'completedAt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().status == 'waiting'
+        && incoming().moveCount == 0
+        && incoming().result == null
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(matchId)
+        && isAuthorizedGoogleUser()
+        && isValidMatch(incoming(), matchId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && existing().userId == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Visibility toggle (allowed even on completed/aborted matches)
+          incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'updatedAt'])
+          // Action 2: Sync owner display name across match history
+          || incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'updatedAt'])
+          // Action 3: Nullify deleted connection reference
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['whiteConnectionId', 'updatedAt'])
+            && incoming().whiteConnectionId == null
+          )
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['blackConnectionId', 'updatedAt'])
+            && incoming().blackConnectionId == null
+          )
+          // Terminal state guard: block gameplay/status/player mutations once completed or aborted
+          || (
+            !(existing().status in ['completed', 'aborted'])
+            && (
+              // Action 4: Commit move atomically with moves/{ply} subcollection write
+              (
+                incoming().moveCount == existing().moveCount + 1
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'currentFen', 'pgn', 'turn', 'moveCount',
+                  'status', 'result', 'resultReason', 'completedAt',
+                  'errorMessage', 'errorMeta', 'updatedAt'
+                ])
+              )
+              // Action 5: Lifecycle status transition (start/pause/abort/complete/error)
+              || incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'result', 'resultReason', 'errorMessage', 'errorMeta',
+                'startedAt', 'completedAt', 'updatedAt'
+              ])
+              // Action 6: Switch players / configure or promote fallback (board state untouched)
+              || incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'whiteConnectionId', 'whiteProvider', 'whiteModel', 'whiteLabel',
+                'whiteFallbackConnectionId', 'whiteFallbackProvider', 'whiteFallbackModel', 'whiteFallbackLabel',
+                'blackConnectionId', 'blackProvider', 'blackModel', 'blackLabel',
+                'blackFallbackConnectionId', 'blackFallbackProvider', 'blackFallbackModel', 'blackFallbackLabel',
+                'errorMessage', 'errorMeta', 'updatedAt'
+              ])
+            )
+          )
+        );
+
+      allow delete: if isValidId(matchId)
+        && isAuthorizedGoogleUser()
+        && existing().userId == request.auth.uid;
+
+      // /matches/{matchId}/moves/{moveId} — Master Gate: strictly inherits parent match permissions
+      match /moves/{moveId} {
+        allow get: if isValidId(matchId)
+          && isValidId(moveId)
+          && (
+            matchDoc(matchId).isPublic == true
+            || (isSignedIn() && matchDoc(matchId).userId == request.auth.uid)
+          );
+
+        allow list: if matchDoc(matchId).isPublic == true
+          || (isSignedIn() && matchDoc(matchId).userId == request.auth.uid);
+
+        allow create: if isValidId(matchId)
+          && isValidId(moveId)
+          && isAuthorizedGoogleUser()
+          && isValidMove(incoming(), matchId, moveId)
+          && incoming().keys().hasAll([
+            'id', 'matchId', 'ply', 'color', 'san', 'uci', 'fromSq', 'toSq',
+            'promotion', 'fenAfter', 'provider', 'model',
+            'latencyMs', 'attempts', 'rationale', 'createdAt'
+          ])
+          && incoming().keys().hasOnly([
+            'id', 'matchId', 'ply', 'color', 'san', 'uci', 'fromSq', 'toSq',
+            'promotion', 'fenAfter', 'provider', 'model',
+            'latencyMs', 'attempts', 'rationale', 'createdAt'
+          ])
+          && incoming().createdAt == request.time
+          && matchDoc(matchId).userId == request.auth.uid
+          && matchDoc(matchId).status == 'running'
+          // Atomicity Guarantee: move write MUST commit in the same batch/transaction as the match state advance
+          && matchDocAfter(matchId).moveCount == incoming().ply
+          && matchDocAfter(matchId).currentFen == incoming().fenAfter;
+
+        allow update: if false;
+
+        allow delete: if isValidId(matchId)
+          && isValidId(moveId)
+          && isAuthorizedGoogleUser()
+          && matchDoc(matchId).userId == request.auth.uid;
+      }
+    }
+  }
+}

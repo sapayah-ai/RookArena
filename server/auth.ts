@@ -1,14 +1,30 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { UserDTO } from '../shared/types.ts';
-import { generateOpaqueToken, hashToken } from './crypto.ts';
-import { createSession, deleteSession, getDb, getSessionUser, toUserDTO } from './db.ts';
+import {
+  FirebaseAuthError,
+  verifyFirebaseGoogleIdToken,
+  type VerifiedGoogleUser,
+} from './firebaseAdmin.ts';
+import {
+  FirestoreRepoError,
+  ensureUserProfileDoc,
+  getUserProfile,
+  toUserDTO,
+} from './firestoreRepo.ts';
 
 export const SESSION_COOKIE_NAME = 'rookarena_session';
-export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+// Firebase ID tokens expire after ~1 hour; mirror with a short-lived HttpOnly cookie for WebSocket auth.
+export const SESSION_COOKIE_MAX_AGE_MS = 1000 * 60 * 55;
 
 export interface AuthenticatedRequest extends Request {
   user?: UserDTO;
-  sessionTokenHash?: string;
+  firebaseUser?: VerifiedGoogleUser;
+  idToken?: string;
+}
+
+export interface ResolvedSession {
+  user: UserDTO;
+  idToken: string;
 }
 
 function isSecureRequest(req: Request): boolean {
@@ -18,14 +34,14 @@ function isSecureRequest(req: Request): boolean {
   return false;
 }
 
-export function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+export function setIdTokenCookie(req: Request, res: Response, idToken: string): void {
   const secure = isSecureRequest(req);
-  res.cookie(SESSION_COOKIE_NAME, rawToken, {
+  res.cookie(SESSION_COOKIE_NAME, idToken, {
     httpOnly: true,
     secure,
     sameSite: secure ? 'none' : 'lax',
     partitioned: secure,
-    maxAge: SESSION_TTL_MS,
+    maxAge: SESSION_COOKIE_MAX_AGE_MS,
     path: '/',
   });
 }
@@ -41,16 +57,7 @@ export function clearSessionCookie(req: Request, res: Response): void {
   });
 }
 
-export function issueSession(req: Request, res: Response, userId: string): string {
-  const db = getDb();
-  const rawToken = generateOpaqueToken();
-  const tokenHash = hashToken(rawToken);
-  createSession(db, tokenHash, userId, SESSION_TTL_MS);
-  setSessionCookie(req, res, rawToken);
-  return rawToken;
-}
-
-export function extractSessionToken(req: Request): { token: string | null; viaCookie: boolean } {
+export function extractBearerOrCookieToken(req: Request): { token: string | null; viaCookie: boolean } {
   const authHeader = req.get('authorization');
   if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
     const bearer = authHeader.slice(7).trim();
@@ -65,10 +72,25 @@ export function extractSessionToken(req: Request): { token: string | null; viaCo
   return { token: null, viaCookie: false };
 }
 
-export function resolveSessionFromHeaders(
+function fallbackUserFromClaims(decoded: VerifiedGoogleUser): UserDTO {
+  const fallbackName = decoded.email.split('@')[0]?.slice(0, 60) || 'Arena User';
+  const nowIso = new Date().toISOString();
+  return {
+    id: decoded.uid,
+    uid: decoded.uid,
+    email: decoded.email,
+    displayName: decoded.name || (fallbackName.length >= 2 ? fallbackName : `${fallbackName} Player`),
+    photoURL: decoded.picture ?? null,
+    createdAt: nowIso,
+    lastLoginAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function resolveSessionFromHeaders(
   authHeader: string | undefined,
   cookieHeader: string | undefined,
-): UserDTO | null {
+): Promise<ResolvedSession | null> {
   let token: string | null = null;
   if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
     token = authHeader.slice(7).trim() || null;
@@ -86,15 +108,26 @@ export function resolveSessionFromHeaders(
     }
   }
   if (!token) return null;
-  const userRow = getSessionUser(getDb(), hashToken(token));
-  return userRow ? toUserDTO(userRow) : null;
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const doc = await getUserProfile(decoded.uid, token);
+    return {
+      user: doc ? toUserDTO(doc) : fallbackUserFromClaims(decoded),
+      idToken: token,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function isSameOrigin(req: Request): boolean {
   const origin = req.get('origin');
   if (!origin) {
-    // Allow non-browser or custom-header requests without Origin
-    return Boolean(req.get('x-requested-with')) || !req.get('sec-fetch-site') || req.get('sec-fetch-site') === 'same-origin';
+    return (
+      Boolean(req.get('x-requested-with')) ||
+      !req.get('sec-fetch-site') ||
+      req.get('sec-fetch-site') === 'same-origin'
+    );
   }
   const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
   if (!host) return false;
@@ -106,71 +139,93 @@ function isSameOrigin(req: Request): boolean {
   }
 }
 
-export function attachOptionalAuth(
+export async function attachOptionalAuth(
   req: AuthenticatedRequest,
   _res: Response,
   next: NextFunction,
-): void {
-  const { token } = extractSessionToken(req);
-  if (token) {
-    const tokenHash = hashToken(token);
-    const userRow = getSessionUser(getDb(), tokenHash);
-    if (userRow) {
-      req.user = toUserDTO(userRow);
-      req.sessionTokenHash = tokenHash;
-    }
+): Promise<void> {
+  const { token } = extractBearerOrCookieToken(req);
+  if (!token) {
+    next();
+    return;
+  }
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const doc = await ensureUserProfileDoc(
+      {
+        uid: decoded.uid,
+        email: decoded.email,
+        displayName: decoded.name || undefined,
+        photoURL: decoded.picture,
+      },
+      token,
+    );
+    req.firebaseUser = decoded;
+    req.user = toUserDTO(doc);
+    req.idToken = token;
+  } catch {
+    // Optional auth: treat invalid/expired token as unauthenticated spectator
   }
   next();
 }
 
-export function requireAuth(
+export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
-): void {
-  const { token, viaCookie } = extractSessionToken(req);
+): Promise<void> {
+  const { token, viaCookie } = extractBearerOrCookieToken(req);
   if (!token) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    res.status(401).json({ error: 'Authentication required. Please continue with Google.' });
     return;
   }
-  // Protect cookie-authenticated state-changing requests against CSRF
   if (viaCookie && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     if (!isSameOrigin(req) && !req.get('x-requested-with')) {
       res.status(403).json({ error: 'Cross-origin request blocked.' });
       return;
     }
   }
-  const tokenHash = hashToken(token);
-  const userRow = getSessionUser(getDb(), tokenHash);
-  if (!userRow) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const doc = await ensureUserProfileDoc(
+      {
+        uid: decoded.uid,
+        email: decoded.email,
+        displayName: decoded.name || undefined,
+        photoURL: decoded.picture,
+      },
+      token,
+    );
+    req.firebaseUser = decoded;
+    req.user = toUserDTO(doc);
+    req.idToken = token;
+    next();
+  } catch (err) {
+    if (err instanceof FirebaseAuthError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    if (err instanceof FirestoreRepoError) {
+      const status = err.httpStatus === 401 ? 401 : err.httpStatus === 403 ? 403 : 502;
+      res.status(status).json({ error: err.message });
+      return;
+    }
+    res.status(401).json({ error: 'Authentication verification failed. Please sign in with Google again.' });
   }
-  req.user = toUserDTO(userRow);
-  req.sessionTokenHash = tokenHash;
-  next();
 }
 
-export function revokeCurrentSession(req: AuthenticatedRequest, res: Response): void {
-  if (req.sessionTokenHash) {
-    deleteSession(getDb(), req.sessionTokenHash);
-  } else {
-    const { token } = extractSessionToken(req);
-    if (token) {
-      deleteSession(getDb(), hashToken(token));
-    }
-  }
+export function revokeCurrentSession(req: Request, res: Response): void {
   clearSessionCookie(req, res);
 }
 
-// Lightweight per-IP sliding window rate limiter for auth endpoints
+// Lightweight per-IP sliding window rate limiter for auth session sync endpoint
 const authAttempts = new Map<string, number[]>();
 
 export function rateLimitAuth(req: Request, res: Response, next: NextFunction): void {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
   const windowMs = 60_000;
-  const maxRequests = 25;
+  const maxRequests = 40;
   const list = (authAttempts.get(ip) || []).filter((t) => now - t < windowMs);
   if (list.length >= maxRequests) {
     res.status(429).json({ error: 'Too many authentication attempts. Please wait a minute.' });

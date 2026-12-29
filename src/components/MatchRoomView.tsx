@@ -508,8 +508,9 @@ export function MatchRoomView({ matchId, onBack }: MatchRoomViewProps) {
   const bottomPlayer = flipped ? blackPlayer : whitePlayer;
 
   const isInspectingEarlier = viewPly < moves.length;
-  const canStartOrResume = ['waiting', 'paused', 'error'].includes(match.status);
-  const canPause = match.status === 'running';
+  const isInterruptedRunner = match.status === 'running' && match.runnerActive === false;
+  const canStartOrResume = ['waiting', 'paused', 'error'].includes(match.status) || isInterruptedRunner;
+  const canPause = match.status === 'running' && !isInterruptedRunner;
   const canAbort = ['waiting', 'running', 'paused', 'error'].includes(match.status);
 
   const renderPlayerBar = (p: typeof topPlayer) => {
@@ -702,6 +703,29 @@ export function MatchRoomView({ matchId, onBack }: MatchRoomViewProps) {
           )}
         </div>
       </div>
+
+      {/* Server Restart Recovery Notice */}
+      {isInterruptedRunner && match.isOwner && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/40 bg-amber-950/25 px-4 py-3 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>
+            This match was paused because the server restarted. All {moves.length} move
+            {moves.length === 1 ? '' : 's'} are safely stored in Cloud Firestore — click{' '}
+            <strong>Resume Match</strong> to continue from the exact position.
+          </span>
+          <button
+            type="button"
+            disabled={busyControl}
+            onClick={() => handleOwnerAction('start')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#2E7CF6] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#4C94FF] cursor-pointer whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5" />
+            Resume Match
+          </button>
+        </div>
+      )}
 
       {/* Match Result / Error Banners */}
       {match.result && match.resultReason && (

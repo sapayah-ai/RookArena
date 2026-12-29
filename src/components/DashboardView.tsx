@@ -81,8 +81,10 @@ export function DashboardView({
     setBusyId(match.id);
     setError(null);
     try {
-      const res =
-        match.status === 'running' ? await api.pauseMatch(match.id) : await api.startMatch(match.id);
+      const isActivelyRunning = match.status === 'running' && match.runnerActive !== false;
+      const res = isActivelyRunning
+        ? await api.pauseMatch(match.id)
+        : await api.startMatch(match.id);
       setMatches((prev) => prev.map((m) => (m.id === match.id ? res.match : m)));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update match state.');
@@ -299,7 +301,7 @@ export function DashboardView({
                         onClick={() => handleToggleRun(m)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3F66] bg-[#060B18] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#4C94FF] hover:text-white disabled:opacity-60 cursor-pointer whitespace-nowrap"
                       >
-                        {m.status === 'running' ? (
+                        {m.status === 'running' && m.runnerActive !== false ? (
                           <>
                             <Pause className="w-3.5 h-3.5" />
                             Pause

@@ -1019,8 +1019,8 @@ export function ProvidersView({ onConnectionsChanged }: ProvidersViewProps) {
             <p>
               <strong className="text-white">Production environment variables:</strong> Set{' '}
               <span className="font-mono">ENCRYPTION_KEY</span> (32+ random characters) in Secrets or
-              Cloud Run env vars so saved keys survive deployments. Optionally set{' '}
-              <span className="font-mono">DATABASE_PATH</span> to a persistent mounted volume path.
+              Cloud Run env vars so saved keys survive restarts and deployments. All user profiles,
+              provider connections, matches, and moves are persisted in Cloud Firestore.
             </p>
           </div>
         )}

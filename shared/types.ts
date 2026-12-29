@@ -187,9 +187,12 @@ export const INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -
 
 export interface UserDTO {
   id: string;
+  uid: string;
   email: string;
   displayName: string;
+  photoURL?: string | null;
   createdAt: string;
+  lastLoginAt?: string;
   updatedAt: string;
 }
 
@@ -271,6 +274,7 @@ export interface MatchDTO {
   updatedAt: string;
   spectatorCount?: number;
   isOwner?: boolean;
+  runnerActive?: boolean;
 }
 
 export interface MoveDTO {

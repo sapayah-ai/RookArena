@@ -2,9 +2,9 @@
 import "dotenv/config";
 import cookieParser from "cookie-parser";
 import express from "express";
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import http from "node:http";
-import path2 from "node:path";
+import path3 from "node:path";
 import { URL as URL2 } from "node:url";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
@@ -135,12 +135,141 @@ var PROVIDER_CATALOG = {
 };
 var INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+// server/firebaseAdmin.ts
+import { getApp, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import fs from "node:fs";
+import path from "node:path";
+var cachedApp = null;
+function readFirebaseProjectId() {
+  const configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
+  if (fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, "utf8");
+    const parsed = JSON.parse(raw);
+    const configProjectId = parsed.projectId?.trim();
+    if (configProjectId && configProjectId !== "remixed-project-id") {
+      return configProjectId;
+    }
+  }
+  const envProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (envProjectId) {
+    return envProjectId;
+  }
+  throw new Error("Firebase projectId is not configured in firebase-applet-config.json.");
+}
+function getFirebaseAdminApp() {
+  if (cachedApp) {
+    return cachedApp;
+  }
+  if (getApps().length > 0) {
+    cachedApp = getApp();
+    return cachedApp;
+  }
+  const projectId = readFirebaseProjectId();
+  cachedApp = initializeApp({ projectId });
+  return cachedApp;
+}
+var FirebaseAuthError = class extends Error {
+  constructor(message, status = 401) {
+    super(message);
+    this.status = status;
+  }
+};
+async function verifyFirebaseGoogleIdToken(token) {
+  if (!token || typeof token !== "string" || token.length < 20) {
+    throw new FirebaseAuthError("Invalid authentication token.", 401);
+  }
+  let decoded;
+  try {
+    const auth = getAuth(getFirebaseAdminApp());
+    decoded = await auth.verifyIdToken(token);
+  } catch (err) {
+    const code = err?.code || "";
+    if (code === "auth/id-token-expired") {
+      throw new FirebaseAuthError("Your Google session expired. Please sign in again.", 401);
+    }
+    throw new FirebaseAuthError("Invalid or unverifiable Firebase ID token.", 401);
+  }
+  const signInProvider = decoded.firebase?.sign_in_provider || "";
+  if (signInProvider !== "google.com") {
+    throw new FirebaseAuthError("Only Google Sign-In accounts are permitted.", 403);
+  }
+  const email = (decoded.email || "").toLowerCase().trim();
+  if (!email) {
+    throw new FirebaseAuthError("Google account email is missing from the ID token.", 401);
+  }
+  if (decoded.email_verified !== true) {
+    throw new FirebaseAuthError("Google account email must be verified.", 403);
+  }
+  const picture = typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture.slice(0, 500) : null;
+  const name = typeof decoded.name === "string" && decoded.name.trim() ? decoded.name.trim().slice(0, 60) : null;
+  return {
+    uid: decoded.uid,
+    email,
+    name,
+    picture,
+    emailVerified: true,
+    signInProvider
+  };
+}
+var secureTokenFetchOverride = null;
+function readFirebaseWebApiKey() {
+  const envKey = process.env.FIREBASE_API_KEY?.trim();
+  if (envKey) return envKey;
+  const configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
+  if (!fs.existsSync(configPath)) {
+    throw new Error("Missing firebase-applet-config.json.");
+  }
+  const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  const apiKey = parsed.apiKey?.trim();
+  if (!apiKey) {
+    throw new Error("Firebase apiKey is missing from firebase-applet-config.json.");
+  }
+  return apiKey;
+}
+async function exchangeFirebaseRefreshToken(refreshToken, expectedUid) {
+  if (!refreshToken || refreshToken.length < 20) {
+    throw new FirebaseAuthError("Refresh token is missing or invalid.", 401);
+  }
+  const apiKey = readFirebaseWebApiKey();
+  const url = `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`;
+  const transport = secureTokenFetchOverride ?? globalThis.fetch;
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken
+  });
+  const res = await transport(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+    signal: AbortSignal.timeout(15e3)
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || !payload.id_token || !payload.user_id) {
+    const code = payload.error?.message || `HTTP_${res.status}`;
+    throw new FirebaseAuthError(
+      `Unable to refresh match authentication session (${code}).`,
+      401
+    );
+  }
+  if (payload.user_id !== expectedUid) {
+    throw new FirebaseAuthError("Refreshed token UID does not match match owner.", 403);
+  }
+  const expiresInSec = Math.max(60, Number(payload.expires_in) || 3600);
+  return {
+    idToken: payload.id_token,
+    refreshToken: payload.refresh_token || refreshToken,
+    expiresAtMs: Date.now() + expiresInSec * 1e3,
+    uid: payload.user_id
+  };
+}
+
+// server/firestoreRepo.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+
 // server/crypto.ts
 import crypto from "node:crypto";
-var SCRYPT_KEYLEN = 64;
-var SCRYPT_COST = 16384;
-var SCRYPT_BLOCK_SIZE = 8;
-var SCRYPT_PARALLEL = 1;
 var cachedMasterKey = null;
 var usingEphemeralKey = false;
 function getMasterKey() {
@@ -207,576 +336,838 @@ function scrubSecrets(message, knownSecrets = []) {
   clean = clean.replace(/AIza[0-9A-Za-z\-_]{20,}/g, "[REDACTED_GEMINI_KEY]").replace(/sk-ant-[A-Za-z0-9\-_]{16,}/g, "[REDACTED_ANTHROPIC_KEY]").replace(/sk-or-[A-Za-z0-9\-_]{16,}/g, "[REDACTED_OPENROUTER_KEY]").replace(/gsk_[A-Za-z0-9\-_]{16,}/g, "[REDACTED_GROQ_KEY]").replace(/xai-[A-Za-z0-9\-_]{16,}/g, "[REDACTED_XAI_KEY]").replace(/csk-[A-Za-z0-9\-_]{16,}/g, "[REDACTED_CEREBRAS_KEY]").replace(/sk-[A-Za-z0-9\-_]{16,}/g, "[REDACTED_API_KEY]").replace(/Bearer\s+[A-Za-z0-9\-_.]+/gi, "Bearer [REDACTED]");
   return clean.slice(0, 500);
 }
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN, {
-    N: SCRYPT_COST,
-    r: SCRYPT_BLOCK_SIZE,
-    p: SCRYPT_PARALLEL
-  });
-  return `scrypt:${SCRYPT_COST}:${SCRYPT_BLOCK_SIZE}:${SCRYPT_PARALLEL}:${salt}:${derived.toString("hex")}`;
-}
-function verifyPassword(password, storedHash) {
-  const parts = storedHash.split(":");
-  if (parts.length !== 6 || parts[0] !== "scrypt") {
-    return false;
-  }
-  const n = Number(parts[1]);
-  const r = Number(parts[2]);
-  const p = Number(parts[3]);
-  const salt = parts[4];
-  const expectedHex = parts[5];
-  if (!Number.isFinite(n) || !Number.isFinite(r) || !Number.isFinite(p) || !salt || !expectedHex) {
-    return false;
-  }
-  const derived = crypto.scryptSync(password, salt, expectedHex.length / 2, { N: n, r, p });
-  const expected = Buffer.from(expectedHex, "hex");
-  if (derived.length !== expected.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(derived, expected);
-}
-function generateOpaqueToken() {
-  return crypto.randomBytes(32).toString("base64url");
-}
-function hashToken(token) {
-  return crypto.createHash("sha256").update(token).digest("hex");
-}
 function generateId() {
   return crypto.randomUUID();
 }
 
-// server/db.ts
-import Database from "better-sqlite3";
-import fs from "node:fs";
-import path from "node:path";
-var dbInstance = null;
-function getDb(customPath) {
-  if (dbInstance && !customPath) {
-    return dbInstance;
+// server/firestoreRepo.ts
+var FirestoreRepoError = class extends Error {
+  constructor(message, httpStatus, code) {
+    super(message);
+    this.name = "FirestoreRepoError";
+    this.httpStatus = httpStatus;
+    this.code = code;
   }
-  const dbPath = customPath || process.env.DATABASE_PATH?.trim() || path.resolve(process.cwd(), "data", "rookarena.db");
-  if (dbPath !== ":memory:") {
-    const dir = path.dirname(dbPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+};
+var cachedConfig = null;
+var fetchOverride = null;
+function getTransport() {
+  return fetchOverride ?? globalThis.fetch;
+}
+function getFirestoreConfig() {
+  if (cachedConfig) return cachedConfig;
+  let projectId = "";
+  let databaseId = "";
+  const configPath = path2.resolve(process.cwd(), "firebase-applet-config.json");
+  if (fs2.existsSync(configPath)) {
+    const parsed = JSON.parse(fs2.readFileSync(configPath, "utf8"));
+    const configProjectId = parsed.projectId?.trim() || "";
+    if (configProjectId && configProjectId !== "remixed-project-id") {
+      projectId = configProjectId;
+      databaseId = parsed.firestoreDatabaseId?.trim() || "";
     }
   }
-  const db2 = new Database(dbPath);
-  db2.pragma("journal_mode = WAL");
-  db2.pragma("foreign_keys = ON");
-  db2.pragma("busy_timeout = 5000");
-  initializeSchema(db2);
-  if (!customPath) {
-    dbInstance = db2;
-    recoverOrphanedMatches(db2);
+  projectId = projectId || process.env.FIREBASE_PROJECT_ID?.trim() || "";
+  databaseId = databaseId || process.env.FIRESTORE_DATABASE_ID?.trim() || "";
+  if (!projectId || projectId === "remixed-project-id") {
+    throw new Error("Firebase projectId is not configured in firebase-applet-config.json.");
   }
-  return db2;
+  const effectiveDbId = databaseId || "(default)";
+  const dbRoot = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(effectiveDbId)}`;
+  cachedConfig = {
+    projectId,
+    databaseId: effectiveDbId,
+    documentsBase: `${dbRoot}/documents`,
+    commitUrl: `${dbRoot}/documents:commit`,
+    queryUrl: `${dbRoot}/documents:runQuery`
+  };
+  return cachedConfig;
 }
-var PROVIDER_CHECK_SQL = `'gemini', 'groq', 'openrouter', 'cerebras', 'openai', 'anthropic', 'xai', 'deepseek', 'custom'`;
-function initializeSchema(db2) {
-  db2.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL UNIQUE,
-      display_name TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      token_hash TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS ai_connections (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      provider TEXT NOT NULL CHECK(provider IN (${PROVIDER_CHECK_SQL})),
-      label TEXT NOT NULL,
-      base_url TEXT,
-      default_model TEXT,
-      encrypted_key TEXT NOT NULL,
-      iv TEXT NOT NULL,
-      auth_tag TEXT NOT NULL,
-      key_hint TEXT NOT NULL,
-      last_tested_at TEXT,
-      last_test_status TEXT NOT NULL DEFAULT 'untested' CHECK(last_test_status IN ('ok', 'error', 'untested')),
-      last_test_error TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS matches (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      is_public INTEGER NOT NULL DEFAULT 1,
-      status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting', 'running', 'paused', 'completed', 'aborted', 'error')),
-      white_connection_id TEXT,
-      white_provider TEXT NOT NULL CHECK(white_provider IN (${PROVIDER_CHECK_SQL})),
-      white_model TEXT NOT NULL,
-      white_label TEXT NOT NULL,
-      black_connection_id TEXT,
-      black_provider TEXT NOT NULL CHECK(black_provider IN (${PROVIDER_CHECK_SQL})),
-      black_model TEXT NOT NULL,
-      black_label TEXT NOT NULL,
-      move_delay_ms INTEGER NOT NULL DEFAULT 1200,
-      max_plies INTEGER NOT NULL DEFAULT 160,
-      current_fen TEXT NOT NULL,
-      pgn TEXT NOT NULL DEFAULT '',
-      turn TEXT NOT NULL DEFAULT 'w' CHECK(turn IN ('w', 'b')),
-      move_count INTEGER NOT NULL DEFAULT 0,
-      result TEXT CHECK(result IS NULL OR result IN ('1-0', '0-1', '1/2-1/2')),
-      result_reason TEXT,
-      error_message TEXT,
-      started_at TEXT,
-      completed_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-      FOREIGN KEY (white_connection_id) REFERENCES ai_connections(id) ON DELETE SET NULL,
-      FOREIGN KEY (black_connection_id) REFERENCES ai_connections(id) ON DELETE SET NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS moves (
-      id TEXT PRIMARY KEY,
-      match_id TEXT NOT NULL,
-      ply INTEGER NOT NULL,
-      color TEXT NOT NULL CHECK(color IN ('w', 'b')),
-      san TEXT NOT NULL,
-      uci TEXT NOT NULL,
-      from_sq TEXT NOT NULL,
-      to_sq TEXT NOT NULL,
-      promotion TEXT,
-      fen_after TEXT NOT NULL,
-      provider TEXT NOT NULL CHECK(provider IN (${PROVIDER_CHECK_SQL})),
-      model TEXT NOT NULL,
-      latency_ms INTEGER NOT NULL DEFAULT 0,
-      attempts INTEGER NOT NULL DEFAULT 1,
-      rationale TEXT,
-      created_at TEXT NOT NULL,
-      UNIQUE(match_id, ply),
-      FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
-    );
-  `);
-  migrateLegacyProviderChecks(db2);
-  ensureConnectionCustomColumns(db2);
-  ensureMatchFallbackColumns(db2);
-  db2.exec(`
-    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-    CREATE INDEX IF NOT EXISTS idx_connections_user ON ai_connections(user_id);
-    CREATE INDEX IF NOT EXISTS idx_matches_user ON matches(user_id);
-    CREATE INDEX IF NOT EXISTS idx_matches_public_updated ON matches(is_public, updated_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_moves_match_ply ON moves(match_id, ply ASC);
-  `);
-}
-function ensureMatchFallbackColumns(db2) {
-  const existingCols = new Set(
-    db2.prepare(`PRAGMA table_info(matches)`).all().map((c) => c.name)
-  );
-  const additions = [
-    ["white_fallback_connection_id", "TEXT"],
-    ["white_fallback_provider", "TEXT"],
-    ["white_fallback_model", "TEXT"],
-    ["white_fallback_label", "TEXT"],
-    ["black_fallback_connection_id", "TEXT"],
-    ["black_fallback_provider", "TEXT"],
-    ["black_fallback_model", "TEXT"],
-    ["black_fallback_label", "TEXT"],
-    ["error_meta_json", "TEXT"]
-  ];
-  for (const [col, type] of additions) {
-    if (!existingCols.has(col)) {
-      db2.exec(`ALTER TABLE matches ADD COLUMN ${col} ${type}`);
-    }
-  }
-}
-function ensureConnectionCustomColumns(db2) {
-  const existingCols = new Set(
-    db2.prepare(`PRAGMA table_info(ai_connections)`).all().map((c) => c.name)
-  );
-  const additions = [
-    ["base_url", "TEXT"],
-    ["default_model", "TEXT"]
-  ];
-  for (const [col, type] of additions) {
-    if (!existingCols.has(col)) {
-      db2.exec(`ALTER TABLE ai_connections ADD COLUMN ${col} ${type}`);
-    }
-  }
-}
-function tableNeedsProviderMigration(db2, tableName) {
-  const row = db2.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`).get(tableName);
-  return Boolean(row?.sql && !row.sql.includes("'custom'"));
-}
-function copyTableCommonColumns(db2, sourceTable, targetTable) {
-  const srcCols = new Set(
-    db2.prepare(`PRAGMA table_info(${sourceTable})`).all().map((c) => c.name)
-  );
-  const dstCols = db2.prepare(`PRAGMA table_info(${targetTable})`).all().map(
-    (c) => c.name
-  );
-  const common = dstCols.filter((c) => srcCols.has(c));
-  const colList = common.join(", ");
-  db2.exec(`INSERT INTO ${targetTable} (${colList}) SELECT ${colList} FROM ${sourceTable}`);
-}
-function migrateLegacyProviderChecks(db2) {
-  const needsConn = tableNeedsProviderMigration(db2, "ai_connections");
-  const needsMatches = tableNeedsProviderMigration(db2, "matches");
-  const needsMoves = tableNeedsProviderMigration(db2, "moves");
-  if (!needsConn && !needsMatches && !needsMoves) {
-    return;
-  }
-  db2.pragma("foreign_keys = OFF");
+function isFirestoreConfigured() {
   try {
-    const tx = db2.transaction(() => {
-      if (needsConn) {
-        db2.exec(`
-          CREATE TABLE ai_connections_v2 (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            provider TEXT NOT NULL CHECK(provider IN (${PROVIDER_CHECK_SQL})),
-            label TEXT NOT NULL,
-            base_url TEXT,
-            default_model TEXT,
-            encrypted_key TEXT NOT NULL,
-            iv TEXT NOT NULL,
-            auth_tag TEXT NOT NULL,
-            key_hint TEXT NOT NULL,
-            last_tested_at TEXT,
-            last_test_status TEXT NOT NULL DEFAULT 'untested' CHECK(last_test_status IN ('ok', 'error', 'untested')),
-            last_test_error TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-          );
-        `);
-        copyTableCommonColumns(db2, "ai_connections", "ai_connections_v2");
-        db2.exec(`
-          DROP TABLE ai_connections;
-          ALTER TABLE ai_connections_v2 RENAME TO ai_connections;
-        `);
-      }
-      if (needsMatches) {
-        db2.exec(`
-          CREATE TABLE matches_v2 (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            is_public INTEGER NOT NULL DEFAULT 1,
-            status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting', 'running', 'paused', 'completed', 'aborted', 'error')),
-            white_connection_id TEXT,
-            white_provider TEXT NOT NULL CHECK(white_provider IN (${PROVIDER_CHECK_SQL})),
-            white_model TEXT NOT NULL,
-            white_label TEXT NOT NULL,
-            white_fallback_connection_id TEXT,
-            white_fallback_provider TEXT,
-            white_fallback_model TEXT,
-            white_fallback_label TEXT,
-            black_connection_id TEXT,
-            black_provider TEXT NOT NULL CHECK(black_provider IN (${PROVIDER_CHECK_SQL})),
-            black_model TEXT NOT NULL,
-            black_label TEXT NOT NULL,
-            black_fallback_connection_id TEXT,
-            black_fallback_provider TEXT,
-            black_fallback_model TEXT,
-            black_fallback_label TEXT,
-            move_delay_ms INTEGER NOT NULL DEFAULT 1200,
-            max_plies INTEGER NOT NULL DEFAULT 160,
-            current_fen TEXT NOT NULL,
-            pgn TEXT NOT NULL DEFAULT '',
-            turn TEXT NOT NULL DEFAULT 'w' CHECK(turn IN ('w', 'b')),
-            move_count INTEGER NOT NULL DEFAULT 0,
-            result TEXT CHECK(result IS NULL OR result IN ('1-0', '0-1', '1/2-1/2')),
-            result_reason TEXT,
-            error_message TEXT,
-            error_meta_json TEXT,
-            started_at TEXT,
-            completed_at TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY (white_connection_id) REFERENCES ai_connections(id) ON DELETE SET NULL,
-            FOREIGN KEY (black_connection_id) REFERENCES ai_connections(id) ON DELETE SET NULL
-          );
-        `);
-        copyTableCommonColumns(db2, "matches", "matches_v2");
-        db2.exec(`
-          DROP TABLE matches;
-          ALTER TABLE matches_v2 RENAME TO matches;
-        `);
-      }
-      if (needsMoves) {
-        db2.exec(`
-          CREATE TABLE moves_v2 (
-            id TEXT PRIMARY KEY,
-            match_id TEXT NOT NULL,
-            ply INTEGER NOT NULL,
-            color TEXT NOT NULL CHECK(color IN ('w', 'b')),
-            san TEXT NOT NULL,
-            uci TEXT NOT NULL,
-            from_sq TEXT NOT NULL,
-            to_sq TEXT NOT NULL,
-            promotion TEXT,
-            fen_after TEXT NOT NULL,
-            provider TEXT NOT NULL CHECK(provider IN (${PROVIDER_CHECK_SQL})),
-            model TEXT NOT NULL,
-            latency_ms INTEGER NOT NULL DEFAULT 0,
-            attempts INTEGER NOT NULL DEFAULT 1,
-            rationale TEXT,
-            created_at TEXT NOT NULL,
-            UNIQUE(match_id, ply),
-            FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
-          );
-        `);
-        copyTableCommonColumns(db2, "moves", "moves_v2");
-        db2.exec(`
-          DROP TABLE moves;
-          ALTER TABLE moves_v2 RENAME TO moves;
-        `);
-      }
-    });
-    tx();
-  } finally {
-    db2.pragma("foreign_keys = ON");
+    getFirestoreConfig();
+    return true;
+  } catch {
+    return false;
   }
 }
-function recoverOrphanedMatches(db2) {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  db2.prepare(
-    `UPDATE matches SET status = 'paused', updated_at = ? WHERE status = 'running'`
-  ).run(now);
+function plyDocId(ply) {
+  return String(ply).padStart(4, "0");
 }
-function toUserDTO(row) {
+function toFsValue(value) {
+  if (value === null || value === void 0) {
+    return { nullValue: null };
+  }
+  if (typeof value === "boolean") {
+    return { booleanValue: value };
+  }
+  if (typeof value === "number") {
+    if (Number.isInteger(value)) {
+      return { integerValue: String(value) };
+    }
+    return { doubleValue: value };
+  }
+  if (typeof value === "string") {
+    return { stringValue: value };
+  }
+  if (Array.isArray(value)) {
+    return { arrayValue: { values: value.map(toFsValue) } };
+  }
+  if (typeof value === "object") {
+    const obj = value;
+    if (typeof obj.__fsTimestamp === "string") {
+      return { timestampValue: obj.__fsTimestamp };
+    }
+    const fields = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== void 0) {
+        fields[k] = toFsValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(value) };
+}
+function fsTimestamp(isoString) {
+  if (!isoString) return null;
+  return { __fsTimestamp: isoString };
+}
+function fromFsValue(value) {
+  if (!value) return null;
+  if ("nullValue" in value) return null;
+  if ("booleanValue" in value) return value.booleanValue;
+  if ("integerValue" in value) return Number(value.integerValue);
+  if ("doubleValue" in value) return Number(value.doubleValue);
+  if ("timestampValue" in value) return value.timestampValue ?? null;
+  if ("stringValue" in value) return value.stringValue ?? "";
+  if ("arrayValue" in value) {
+    return (value.arrayValue?.values ?? []).map(fromFsValue);
+  }
+  if ("mapValue" in value) {
+    const out = {};
+    for (const [k, v] of Object.entries(value.mapValue?.fields ?? {})) {
+      out[k] = fromFsValue(v);
+    }
+    return out;
+  }
+  return null;
+}
+function fromFsDoc(doc) {
+  const out = {};
+  for (const [k, v] of Object.entries(doc.fields ?? {})) {
+    out[k] = fromFsValue(v);
+  }
+  return out;
+}
+function toFsFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== void 0) {
+      fields[k] = toFsValue(v);
+    }
+  }
+  return fields;
+}
+function docResourceName(relativePath) {
+  const cfg = getFirestoreConfig();
+  return `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents/${relativePath}`;
+}
+function buildHeaders(idToken) {
+  const headers = {
+    Accept: "application/json",
+    "Content-Type": "application/json"
+  };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  return headers;
+}
+async function parseErrorResponse(res) {
+  const body = await res.json().catch(() => ({}));
+  const message = body.error?.message || `Firestore request failed (HTTP ${res.status}).`;
+  const code = body.error?.status || String(res.status);
+  return new FirestoreRepoError(message, res.status, code);
+}
+async function fsGetDoc(relativePath, idToken) {
+  const cfg = getFirestoreConfig();
+  const url = `${cfg.documentsBase}/${relativePath}`;
+  const res = await getTransport()(url, {
+    method: "GET",
+    headers: buildHeaders(idToken),
+    signal: AbortSignal.timeout(15e3)
+  });
+  if (res.status === 404) {
+    return null;
+  }
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  const doc = await res.json();
   return {
-    id: row.id,
-    email: row.email,
-    displayName: row.display_name,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
+    data: fromFsDoc(doc),
+    updateTime: doc.updateTime || ""
   };
 }
-function resolveConnectionApiKey(row) {
-  if (!row.encrypted_key && !row.iv && !row.auth_tag) {
-    if (row.provider === "custom") {
+async function fsListCollection(collectionPath, idToken, pageSize = 300) {
+  const cfg = getFirestoreConfig();
+  const results = [];
+  let pageToken;
+  for (let page = 0; page < 5; page++) {
+    const params = new URLSearchParams({ pageSize: String(Math.min(300, pageSize)) });
+    if (pageToken) params.set("pageToken", pageToken);
+    const url = `${cfg.documentsBase}/${collectionPath}?${params.toString()}`;
+    const res = await getTransport()(url, {
+      method: "GET",
+      headers: buildHeaders(idToken),
+      signal: AbortSignal.timeout(15e3)
+    });
+    if (res.status === 404) {
+      return [];
+    }
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const payload = await res.json();
+    for (const doc of payload.documents ?? []) {
+      results.push({
+        data: fromFsDoc(doc),
+        updateTime: doc.updateTime || "",
+        name: doc.name
+      });
+    }
+    if (!payload.nextPageToken || results.length >= pageSize) {
+      break;
+    }
+    pageToken = payload.nextPageToken;
+  }
+  return results;
+}
+async function fsRunEqualityQuery(collectionId, fieldPath, value, idToken, limit = 100, parentPath) {
+  const cfg = getFirestoreConfig();
+  const queryUrl = parentPath ? `${cfg.documentsBase}/${parentPath}:runQuery` : cfg.queryUrl;
+  const body = {
+    structuredQuery: {
+      from: [{ collectionId }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath },
+          op: "EQUAL",
+          value: toFsValue(value)
+        }
+      },
+      limit
+    }
+  };
+  const res = await getTransport()(queryUrl, {
+    method: "POST",
+    headers: buildHeaders(idToken),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15e3)
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  const rows = await res.json();
+  const out = [];
+  for (const row of rows) {
+    if (row.document) {
+      out.push({
+        data: fromFsDoc(row.document),
+        updateTime: row.document.updateTime || "",
+        name: row.document.name
+      });
+    }
+  }
+  return out;
+}
+async function fsCommit(writes, idToken) {
+  const cfg = getFirestoreConfig();
+  const res = await getTransport()(cfg.commitUrl, {
+    method: "POST",
+    headers: buildHeaders(idToken),
+    body: JSON.stringify({ writes }),
+    signal: AbortSignal.timeout(15e3)
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  const data = await res.json();
+  return {
+    commitTime: data.commitTime || (/* @__PURE__ */ new Date()).toISOString(),
+    writeResults: data.writeResults || []
+  };
+}
+function toUserDTO(doc) {
+  return {
+    id: doc.uid,
+    uid: doc.uid,
+    email: doc.email,
+    displayName: doc.displayName,
+    photoURL: doc.photoURL || null,
+    createdAt: doc.createdAt,
+    lastLoginAt: doc.lastLoginAt,
+    updatedAt: doc.lastLoginAt || doc.createdAt
+  };
+}
+function resolveConnectionApiKey(doc) {
+  if (!doc.encryptedKey && !doc.iv && !doc.authTag) {
+    if (doc.provider === "custom") {
       return "";
     }
     throw new Error("Stored API key is missing.");
   }
-  return decryptSecret(row.encrypted_key, row.iv, row.auth_tag);
+  return decryptSecret(doc.encryptedKey, doc.iv, doc.authTag);
 }
-function toConnectionDTO(row) {
-  const hasApiKey = Boolean(row.encrypted_key && row.iv && row.auth_tag);
+function toConnectionDTO(doc) {
+  const hasApiKey = Boolean(doc.encryptedKey && doc.iv && doc.authTag);
   return {
-    id: row.id,
-    provider: row.provider,
-    label: row.label,
-    keyHint: hasApiKey ? row.key_hint : "No key",
+    id: doc.id,
+    provider: doc.provider,
+    label: doc.label,
+    keyHint: hasApiKey ? doc.keyHint : "No key",
     hasApiKey,
-    baseUrl: row.base_url ?? null,
-    defaultModel: row.default_model ?? null,
-    lastTestedAt: row.last_tested_at,
-    lastTestStatus: row.last_test_status,
-    lastTestError: row.last_test_error,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
+    baseUrl: doc.baseUrl ?? null,
+    defaultModel: doc.defaultModel ?? null,
+    lastTestedAt: doc.lastTestedAt ?? null,
+    lastTestStatus: doc.lastTestStatus,
+    lastTestError: doc.lastTestError ?? null,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt
   };
 }
-function parseErrorMeta(raw) {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
+function toMatchDTO(doc, requesterUserId) {
+  return {
+    id: doc.id,
+    userId: doc.userId,
+    ownerName: doc.ownerName || "Arena Host",
+    title: doc.title,
+    isPublic: Boolean(doc.isPublic),
+    status: doc.status,
+    whiteConnectionId: doc.whiteConnectionId ?? null,
+    whiteProvider: doc.whiteProvider,
+    whiteModel: doc.whiteModel,
+    whiteLabel: doc.whiteLabel,
+    whiteFallbackConnectionId: doc.whiteFallbackConnectionId ?? null,
+    whiteFallbackProvider: doc.whiteFallbackProvider ?? null,
+    whiteFallbackModel: doc.whiteFallbackModel ?? null,
+    whiteFallbackLabel: doc.whiteFallbackLabel ?? null,
+    blackConnectionId: doc.blackConnectionId ?? null,
+    blackProvider: doc.blackProvider,
+    blackModel: doc.blackModel,
+    blackLabel: doc.blackLabel,
+    blackFallbackConnectionId: doc.blackFallbackConnectionId ?? null,
+    blackFallbackProvider: doc.blackFallbackProvider ?? null,
+    blackFallbackModel: doc.blackFallbackModel ?? null,
+    blackFallbackLabel: doc.blackFallbackLabel ?? null,
+    moveDelayMs: doc.moveDelayMs,
+    maxPlies: doc.maxPlies,
+    currentFen: doc.currentFen,
+    pgn: doc.pgn,
+    turn: doc.turn,
+    moveCount: doc.moveCount,
+    result: doc.result ?? null,
+    resultReason: doc.resultReason ?? null,
+    errorMessage: doc.errorMessage ?? null,
+    errorMeta: doc.errorMeta ?? null,
+    startedAt: doc.startedAt ?? null,
+    completedAt: doc.completedAt ?? null,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    isOwner: Boolean(requesterUserId && requesterUserId === doc.userId)
+  };
+}
+function toMoveDTO(doc) {
+  return {
+    id: doc.id,
+    matchId: doc.matchId,
+    ply: doc.ply,
+    color: doc.color,
+    san: doc.san,
+    uci: doc.uci,
+    fromSq: doc.fromSq,
+    toSq: doc.toSq,
+    promotion: doc.promotion ?? null,
+    fenAfter: doc.fenAfter,
+    provider: doc.provider,
+    model: doc.model,
+    latencyMs: doc.latencyMs,
+    attempts: doc.attempts,
+    rationale: doc.rationale ?? null,
+    createdAt: doc.createdAt
+  };
+}
+async function getUserProfile(uid, idToken) {
+  const res = await fsGetDoc(`users/${encodeURIComponent(uid)}`, idToken);
+  return res ? res.data : null;
+}
+async function ensureUserProfileDoc(profile, idToken) {
+  const cleanEmail = profile.email.trim().slice(0, 160);
+  const fallbackName = cleanEmail.split("@")[0]?.slice(0, 60) || "Arena User";
+  const safeFallback = fallbackName.length >= 2 ? fallbackName : `${fallbackName} Player`;
+  const cleanDisplayName = profile.displayName && profile.displayName.trim().length >= 2 ? profile.displayName.trim().slice(0, 60) : safeFallback;
+  const cleanPhoto = typeof profile.photoURL === "string" && profile.photoURL.startsWith("https://") ? profile.photoURL.slice(0, 500) : "";
+  const existing = await getUserProfile(profile.uid, idToken);
+  if (!existing) {
+    const resourceName = docResourceName(`users/${profile.uid}`);
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    await fsCommit(
+      [
+        {
+          update: {
+            name: resourceName,
+            fields: toFsFields({
+              uid: profile.uid,
+              displayName: cleanDisplayName,
+              email: cleanEmail,
+              photoURL: cleanPhoto
+            })
+          },
+          updateTransforms: [
+            { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "lastLoginAt", setToServerValue: "REQUEST_TIME" }
+          ],
+          currentDocument: { exists: false }
+        }
+      ],
+      idToken
+    );
+    return {
+      uid: profile.uid,
+      email: cleanEmail,
+      displayName: cleanDisplayName,
+      photoURL: cleanPhoto,
+      createdAt: nowIso,
+      lastLoginAt: nowIso
+    };
+  }
+  const nextName = profile.syncDisplayName && profile.displayName && profile.displayName.trim().length >= 2 ? profile.displayName.trim().slice(0, 60) : existing.displayName;
+  const nextPhoto = profile.photoURL !== void 0 ? cleanPhoto : existing.photoURL || "";
+  const nameChanged = nextName !== existing.displayName;
+  const photoChanged = nextPhoto !== (existing.photoURL || "");
+  if (nameChanged) {
+    await updateUserDisplayNameDoc(profile.uid, nextName, idToken);
+  }
+  if (photoChanged) {
+    await fsCommit(
+      [
+        {
+          update: {
+            name: docResourceName(`users/${profile.uid}`),
+            fields: toFsFields({ photoURL: nextPhoto })
+          },
+          updateMask: { fieldPaths: ["photoURL"] },
+          updateTransforms: [{ fieldPath: "lastLoginAt", setToServerValue: "REQUEST_TIME" }],
+          currentDocument: { exists: true }
+        }
+      ],
+      idToken
+    );
+  }
+  return {
+    ...existing,
+    displayName: nextName,
+    photoURL: nextPhoto
+  };
+}
+async function updateUserDisplayNameDoc(uid, displayName, idToken) {
+  const cleanName = displayName.trim().slice(0, 60);
+  await fsCommit(
+    [
+      {
+        update: {
+          name: docResourceName(`users/${uid}`),
+          fields: toFsFields({ displayName: cleanName })
+        },
+        updateMask: { fieldPaths: ["displayName"] },
+        currentDocument: { exists: true }
+      }
+    ],
+    idToken
+  );
+  const updated = await getUserProfile(uid, idToken);
+  if (!updated) {
+    throw new FirestoreRepoError("User profile not found after update.", 404, "NOT_FOUND");
+  }
+  return updated;
+}
+async function syncOwnerNameAcrossMatches(uid, ownerName, idToken) {
+  const cleanName = ownerName.trim().slice(0, 60);
+  const matches = await listUserMatches(uid, idToken, 100);
+  const stale = matches.filter((m) => m.ownerName !== cleanName);
+  if (stale.length === 0) return;
+  for (let i = 0; i < stale.length; i += 200) {
+    const chunk = stale.slice(i, i + 200);
+    await fsCommit(
+      chunk.map((m) => ({
+        update: {
+          name: docResourceName(`matches/${m.id}`),
+          fields: toFsFields({ ownerName: cleanName })
+        },
+        updateMask: { fieldPaths: ["ownerName"] },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        currentDocument: { exists: true }
+      })),
+      idToken
+    );
   }
 }
-function toMatchDTO(row, requesterUserId) {
-  return {
-    id: row.id,
-    userId: row.user_id,
-    ownerName: row.owner_name || "Arena Host",
-    title: row.title,
-    isPublic: Boolean(row.is_public),
-    status: row.status,
-    whiteConnectionId: row.white_connection_id,
-    whiteProvider: row.white_provider,
-    whiteModel: row.white_model,
-    whiteLabel: row.white_label,
-    whiteFallbackConnectionId: row.white_fallback_connection_id ?? null,
-    whiteFallbackProvider: row.white_fallback_provider ?? null,
-    whiteFallbackModel: row.white_fallback_model ?? null,
-    whiteFallbackLabel: row.white_fallback_label ?? null,
-    blackConnectionId: row.black_connection_id,
-    blackProvider: row.black_provider,
-    blackModel: row.black_model,
-    blackLabel: row.black_label,
-    blackFallbackConnectionId: row.black_fallback_connection_id ?? null,
-    blackFallbackProvider: row.black_fallback_provider ?? null,
-    blackFallbackModel: row.black_fallback_model ?? null,
-    blackFallbackLabel: row.black_fallback_label ?? null,
-    moveDelayMs: row.move_delay_ms,
-    maxPlies: row.max_plies,
-    currentFen: row.current_fen,
-    pgn: row.pgn,
-    turn: row.turn,
-    moveCount: row.move_count,
-    result: row.result,
-    resultReason: row.result_reason,
-    errorMessage: row.error_message,
-    errorMeta: parseErrorMeta(row.error_meta_json),
-    startedAt: row.started_at,
-    completedAt: row.completed_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    isOwner: Boolean(requesterUserId && requesterUserId === row.user_id)
+async function listUserConnections(uid, idToken) {
+  const items = await fsRunEqualityQuery(
+    "connections",
+    "userId",
+    uid,
+    idToken,
+    200,
+    `users/${encodeURIComponent(uid)}`
+  );
+  return items.map((item) => item.data).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+}
+async function findConnectionByIdForUser(uid, connectionId, idToken) {
+  const res = await fsGetDoc(
+    `users/${encodeURIComponent(uid)}/connections/${encodeURIComponent(connectionId)}`,
+    idToken
+  );
+  if (!res || res.data.userId !== uid) return null;
+  return res.data;
+}
+async function createConnectionDoc(uid, input, idToken) {
+  const id = input.id || generateId();
+  const payload = {
+    id,
+    userId: uid,
+    provider: input.provider,
+    label: input.label,
+    baseUrl: input.baseUrl ?? null,
+    defaultModel: input.defaultModel ?? null,
+    encryptedKey: input.encryptedKey,
+    iv: input.iv,
+    authTag: input.authTag,
+    keyHint: input.keyHint,
+    lastTestedAt: null,
+    lastTestStatus: "untested",
+    lastTestError: null
   };
+  await fsCommit(
+    [
+      {
+        update: {
+          name: docResourceName(`users/${uid}/connections/${id}`),
+          fields: toFsFields(payload)
+        },
+        updateTransforms: [
+          { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+          { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+        ],
+        currentDocument: { exists: false }
+      }
+    ],
+    idToken
+  );
+  return await findConnectionByIdForUser(uid, id, idToken);
 }
-function toMoveDTO(row) {
-  return {
-    id: row.id,
-    matchId: row.match_id,
-    ply: row.ply,
-    color: row.color,
-    san: row.san,
-    uci: row.uci,
-    fromSq: row.from_sq,
-    toSq: row.to_sq,
-    promotion: row.promotion,
-    fenAfter: row.fen_after,
-    provider: row.provider,
-    model: row.model,
-    latencyMs: row.latency_ms,
-    attempts: row.attempts,
-    rationale: row.rationale,
-    createdAt: row.created_at
-  };
+async function updateConnectionDoc(uid, connectionId, patch, idToken) {
+  const fieldsToUpdate = {};
+  const fieldPaths = [];
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== void 0) {
+      fieldsToUpdate[k] = k === "lastTestedAt" ? fsTimestamp(v) : v;
+      fieldPaths.push(k);
+    }
+  }
+  await fsCommit(
+    [
+      {
+        update: {
+          name: docResourceName(`users/${uid}/connections/${connectionId}`),
+          fields: toFsFields(fieldsToUpdate)
+        },
+        updateMask: { fieldPaths },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        currentDocument: { exists: true }
+      }
+    ],
+    idToken
+  );
+  const updated = await findConnectionByIdForUser(uid, connectionId, idToken);
+  if (!updated) {
+    throw new FirestoreRepoError("Connection not found after update.", 404, "NOT_FOUND");
+  }
+  return updated;
 }
-function findUserByEmail(db2, email) {
-  return db2.prepare(`SELECT * FROM users WHERE email = ?`).get(email.toLowerCase().trim());
+async function deleteConnectionDoc(uid, connectionId, idToken) {
+  await fsCommit(
+    [
+      {
+        delete: docResourceName(`users/${uid}/connections/${connectionId}`)
+      }
+    ],
+    idToken
+  );
 }
-function findUserById(db2, id) {
-  return db2.prepare(`SELECT * FROM users WHERE id = ?`).get(id);
+async function findMatchById(matchId, idToken) {
+  const res = await fsGetDoc(`matches/${encodeURIComponent(matchId)}`, idToken);
+  if (!res) return null;
+  return { doc: res.data, updateTime: res.updateTime };
 }
-function createUser(db2, email, displayName, passwordHash) {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const id = generateId();
-  const cleanEmail = email.toLowerCase().trim();
-  const cleanName = displayName.trim();
-  db2.prepare(
-    `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(id, cleanEmail, cleanName, passwordHash, now, now);
-  return findUserById(db2, id);
+async function listUserMatches(uid, idToken, limit = 100) {
+  const items = await fsRunEqualityQuery("matches", "userId", uid, idToken, limit);
+  return items.map((item) => item.data).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
 }
-function createSession(db2, tokenHash, userId, ttlMs) {
-  const now = Date.now();
-  db2.prepare(
-    `INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`
-  ).run(tokenHash, userId, new Date(now).toISOString(), new Date(now + ttlMs).toISOString());
-}
-function getSessionUser(db2, tokenHash) {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const row = db2.prepare(
-    `SELECT u.* FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`
-  ).get(tokenHash, now);
-  return row;
-}
-function deleteSession(db2, tokenHash) {
-  db2.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
-}
-function deleteUserSessions(db2, userId, exceptTokenHash) {
-  if (exceptTokenHash) {
-    db2.prepare(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`).run(userId, exceptTokenHash);
+async function listPublicMatches(statusFilter, limit = 50) {
+  const items = await fsRunEqualityQuery("matches", "isPublic", true, null, 100);
+  let matches = items.map((item) => item.data);
+  if (statusFilter === "live") {
+    matches = matches.filter((m) => ["running", "paused", "waiting"].includes(m.status));
+    const rank = (s) => s === "running" ? 0 : s === "paused" ? 1 : 2;
+    matches.sort((a, b) => {
+      const diff = rank(a.status) - rank(b.status);
+      return diff !== 0 ? diff : (b.updatedAt || "").localeCompare(a.updatedAt || "");
+    });
+  } else if (statusFilter === "completed") {
+    matches = matches.filter((m) => ["completed", "aborted"].includes(m.status));
+    matches.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
   } else {
-    db2.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+    const rank = (s) => s === "running" ? 0 : s === "waiting" ? 1 : s === "paused" ? 2 : 3;
+    matches.sort((a, b) => {
+      const diff = rank(a.status) - rank(b.status);
+      return diff !== 0 ? diff : (b.updatedAt || "").localeCompare(a.updatedAt || "");
+    });
+  }
+  return matches.slice(0, limit);
+}
+async function createMatchDoc(input, idToken) {
+  const payload = {
+    ...input,
+    startedAt: fsTimestamp(input.startedAt),
+    completedAt: fsTimestamp(input.completedAt)
+  };
+  await fsCommit(
+    [
+      {
+        update: {
+          name: docResourceName(`matches/${input.id}`),
+          fields: toFsFields(payload)
+        },
+        updateTransforms: [
+          { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+          { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+        ],
+        currentDocument: { exists: false }
+      }
+    ],
+    idToken
+  );
+  const created = await findMatchById(input.id, idToken);
+  if (!created) {
+    throw new FirestoreRepoError("Match not found after creation.", 500, "INTERNAL");
+  }
+  return created;
+}
+async function updateMatchFields(matchId, patch, idToken, options) {
+  const fieldsToUpdate = {};
+  const fieldPaths = [];
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== void 0) {
+      if (k === "startedAt" || k === "completedAt") {
+        fieldsToUpdate[k] = fsTimestamp(v);
+      } else {
+        fieldsToUpdate[k] = v;
+      }
+      fieldPaths.push(k);
+    }
+  }
+  await fsCommit(
+    [
+      {
+        update: {
+          name: docResourceName(`matches/${matchId}`),
+          fields: toFsFields(fieldsToUpdate)
+        },
+        updateMask: { fieldPaths },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        currentDocument: options?.expectedUpdateTime ? { exists: true, updateTime: options.expectedUpdateTime } : { exists: true }
+      }
+    ],
+    idToken
+  );
+  const updated = await findMatchById(matchId, idToken);
+  if (!updated) {
+    throw new FirestoreRepoError("Match not found after update.", 404, "NOT_FOUND");
+  }
+  return updated;
+}
+async function clearDeletedConnectionReferences(uid, connectionId, idToken) {
+  const matches = await listUserMatches(uid, idToken, 100);
+  const writes = [];
+  for (const m of matches) {
+    const patch = {};
+    const paths = [];
+    if (m.whiteConnectionId === connectionId) {
+      patch.whiteConnectionId = null;
+      paths.push("whiteConnectionId");
+    }
+    if (m.blackConnectionId === connectionId) {
+      patch.blackConnectionId = null;
+      paths.push("blackConnectionId");
+    }
+    if (paths.length === 1) {
+      writes.push({
+        update: {
+          name: docResourceName(`matches/${m.id}`),
+          fields: toFsFields(patch)
+        },
+        updateMask: { fieldPaths: paths },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        currentDocument: { exists: true }
+      });
+    } else if (paths.length === 2) {
+      writes.push({
+        update: {
+          name: docResourceName(`matches/${m.id}`),
+          fields: toFsFields({ whiteConnectionId: null })
+        },
+        updateMask: { fieldPaths: ["whiteConnectionId"] },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        currentDocument: { exists: true }
+      });
+      writes.push({
+        update: {
+          name: docResourceName(`matches/${m.id}`),
+          fields: toFsFields({ blackConnectionId: null })
+        },
+        updateMask: { fieldPaths: ["blackConnectionId"] },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        currentDocument: { exists: true }
+      });
+    }
+  }
+  for (let i = 0; i < writes.length; i += 200) {
+    await fsCommit(writes.slice(i, i + 200), idToken);
   }
 }
-function pruneExpiredSessions(db2) {
-  db2.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run((/* @__PURE__ */ new Date()).toISOString());
+async function listMatchMoves(matchId, idToken) {
+  const items = await fsListCollection(
+    `matches/${encodeURIComponent(matchId)}/moves`,
+    idToken,
+    310
+  );
+  return items.map((item) => item.data).sort((a, b) => a.ply - b.ply);
 }
-function listUserConnections(db2, userId) {
-  return db2.prepare(`SELECT * FROM ai_connections WHERE user_id = ? ORDER BY created_at DESC`).all(userId);
-}
-function findConnectionByIdForUser(db2, id, userId) {
-  return db2.prepare(`SELECT * FROM ai_connections WHERE id = ? AND user_id = ?`).get(id, userId);
-}
-function findMatchById(db2, id) {
-  return db2.prepare(
-    `SELECT m.*, u.display_name AS owner_name
-       FROM matches m
-       JOIN users u ON u.id = m.user_id
-       WHERE m.id = ?`
-  ).get(id);
-}
-function listMatchMoves(db2, matchId) {
-  return db2.prepare(`SELECT * FROM moves WHERE match_id = ? ORDER BY ply ASC`).all(matchId);
-}
-function listUserMatches(db2, userId, limit = 100) {
-  return db2.prepare(
-    `SELECT m.*, u.display_name AS owner_name
-       FROM matches m
-       JOIN users u ON u.id = m.user_id
-       WHERE m.user_id = ?
-       ORDER BY m.updated_at DESC
-       LIMIT ?`
-  ).all(userId, limit);
-}
-function listPublicMatches(db2, status, limit = 50) {
-  if (status === "live") {
-    return db2.prepare(
-      `SELECT m.*, u.display_name AS owner_name
-         FROM matches m
-         JOIN users u ON u.id = m.user_id
-         WHERE m.is_public = 1 AND m.status IN ('running', 'paused', 'waiting')
-         ORDER BY CASE m.status WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, m.updated_at DESC
-         LIMIT ?`
-    ).all(limit);
+async function commitMoveAndMatchAtomically(params) {
+  const moveKey = plyDocId(params.move.ply);
+  const movePath = `matches/${params.matchId}/moves/${moveKey}`;
+  const matchPath = `matches/${params.matchId}`;
+  const matchTransforms = [
+    { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+  ];
+  const matchFields = {
+    currentFen: params.matchUpdate.currentFen,
+    pgn: params.matchUpdate.pgn,
+    turn: params.matchUpdate.turn,
+    moveCount: params.matchUpdate.moveCount,
+    status: params.matchUpdate.status,
+    result: params.matchUpdate.result,
+    resultReason: params.matchUpdate.resultReason,
+    errorMessage: null,
+    errorMeta: null
+  };
+  const matchFieldPaths = Object.keys(matchFields);
+  if (params.matchUpdate.completedAt !== null) {
+    matchTransforms.push({ fieldPath: "completedAt", setToServerValue: "REQUEST_TIME" });
+  } else {
+    matchFields.completedAt = null;
+    matchFieldPaths.push("completedAt");
   }
-  if (status === "completed") {
-    return db2.prepare(
-      `SELECT m.*, u.display_name AS owner_name
-         FROM matches m
-         JOIN users u ON u.id = m.user_id
-         WHERE m.is_public = 1 AND m.status IN ('completed', 'aborted')
-         ORDER BY m.updated_at DESC
-         LIMIT ?`
-    ).all(limit);
+  const commitRes = await fsCommit(
+    [
+      {
+        update: {
+          name: docResourceName(movePath),
+          fields: toFsFields(params.move)
+        },
+        updateTransforms: [{ fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" }],
+        // Guarantees the same ply can never be inserted twice even across concurrent runners.
+        currentDocument: { exists: false }
+      },
+      {
+        update: {
+          name: docResourceName(matchPath),
+          fields: toFsFields(matchFields)
+        },
+        updateMask: { fieldPaths: matchFieldPaths },
+        updateTransforms: matchTransforms,
+        // Optimistic concurrency guard: rejects stale board writes immediately.
+        currentDocument: params.expectedMatchUpdateTime ? { exists: true, updateTime: params.expectedMatchUpdateTime } : { exists: true }
+      }
+    ],
+    params.idToken
+  );
+  const updatedMatch = await findMatchById(params.matchId, params.idToken);
+  if (!updatedMatch) {
+    throw new FirestoreRepoError("Match disappeared after move commit.", 500, "INTERNAL");
   }
-  return db2.prepare(
-    `SELECT m.*, u.display_name AS owner_name
-       FROM matches m
-       JOIN users u ON u.id = m.user_id
-       WHERE m.is_public = 1
-       ORDER BY CASE m.status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, m.updated_at DESC
-       LIMIT ?`
-  ).all(limit);
+  const committedMove = {
+    ...params.move,
+    createdAt: commitRes.commitTime
+  };
+  return { match: updatedMatch, move: committedMove };
+}
+async function deleteMatchWithMoves(matchId, idToken) {
+  const moves = await listMatchMoves(matchId, idToken);
+  const deleteWrites = moves.map((m) => ({
+    delete: docResourceName(`matches/${matchId}/moves/${plyDocId(m.ply)}`)
+  }));
+  for (let i = 0; i < deleteWrites.length; i += 200) {
+    await fsCommit(deleteWrites.slice(i, i + 200), idToken);
+  }
+  await fsCommit(
+    [
+      {
+        delete: docResourceName(`matches/${matchId}`)
+      }
+    ],
+    idToken
+  );
+}
+async function deleteAllUserData(uid, idToken) {
+  const matches = await listUserMatches(uid, idToken, 200);
+  for (const m of matches) {
+    await deleteMatchWithMoves(m.id, idToken);
+  }
+  const connections = await listUserConnections(uid, idToken);
+  const connDeletes = connections.map((c) => ({
+    delete: docResourceName(`users/${uid}/connections/${c.id}`)
+  }));
+  for (let i = 0; i < connDeletes.length; i += 200) {
+    await fsCommit(connDeletes.slice(i, i + 200), idToken);
+  }
+  await fsCommit(
+    [
+      {
+        delete: docResourceName(`users/${uid}`)
+      }
+    ],
+    idToken
+  );
 }
 
 // server/auth.ts
 var SESSION_COOKIE_NAME = "rookarena_session";
-var SESSION_TTL_MS = 1e3 * 60 * 60 * 24 * 14;
+var SESSION_COOKIE_MAX_AGE_MS = 1e3 * 60 * 55;
 function isSecureRequest(req) {
   if (req.secure) return true;
   const proto = req.get("x-forwarded-proto");
   if (proto && proto.split(",")[0].trim() === "https") return true;
   return false;
 }
-function setSessionCookie(req, res, rawToken) {
+function setIdTokenCookie(req, res, idToken) {
   const secure = isSecureRequest(req);
-  res.cookie(SESSION_COOKIE_NAME, rawToken, {
+  res.cookie(SESSION_COOKIE_NAME, idToken, {
     httpOnly: true,
     secure,
     sameSite: secure ? "none" : "lax",
     partitioned: secure,
-    maxAge: SESSION_TTL_MS,
+    maxAge: SESSION_COOKIE_MAX_AGE_MS,
     path: "/"
   });
 }
@@ -790,15 +1181,7 @@ function clearSessionCookie(req, res) {
     path: "/"
   });
 }
-function issueSession(req, res, userId) {
-  const db2 = getDb();
-  const rawToken = generateOpaqueToken();
-  const tokenHash = hashToken(rawToken);
-  createSession(db2, tokenHash, userId, SESSION_TTL_MS);
-  setSessionCookie(req, res, rawToken);
-  return rawToken;
-}
-function extractSessionToken(req) {
+function extractBearerOrCookieToken(req) {
   const authHeader = req.get("authorization");
   if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
     const bearer = authHeader.slice(7).trim();
@@ -810,7 +1193,21 @@ function extractSessionToken(req) {
   }
   return { token: null, viaCookie: false };
 }
-function resolveSessionFromHeaders(authHeader, cookieHeader) {
+function fallbackUserFromClaims(decoded) {
+  const fallbackName = decoded.email.split("@")[0]?.slice(0, 60) || "Arena User";
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  return {
+    id: decoded.uid,
+    uid: decoded.uid,
+    email: decoded.email,
+    displayName: decoded.name || (fallbackName.length >= 2 ? fallbackName : `${fallbackName} Player`),
+    photoURL: decoded.picture ?? null,
+    createdAt: nowIso,
+    lastLoginAt: nowIso,
+    updatedAt: nowIso
+  };
+}
+async function resolveSessionFromHeaders(authHeader, cookieHeader) {
   let token = null;
   if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
     token = authHeader.slice(7).trim() || null;
@@ -828,8 +1225,16 @@ function resolveSessionFromHeaders(authHeader, cookieHeader) {
     }
   }
   if (!token) return null;
-  const userRow = getSessionUser(getDb(), hashToken(token));
-  return userRow ? toUserDTO(userRow) : null;
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const doc = await getUserProfile(decoded.uid, token);
+    return {
+      user: doc ? toUserDTO(doc) : fallbackUserFromClaims(decoded),
+      idToken: token
+    };
+  } catch {
+    return null;
+  }
 }
 function isSameOrigin(req) {
   const origin = req.get("origin");
@@ -845,22 +1250,34 @@ function isSameOrigin(req) {
     return false;
   }
 }
-function attachOptionalAuth(req, _res, next) {
-  const { token } = extractSessionToken(req);
-  if (token) {
-    const tokenHash = hashToken(token);
-    const userRow = getSessionUser(getDb(), tokenHash);
-    if (userRow) {
-      req.user = toUserDTO(userRow);
-      req.sessionTokenHash = tokenHash;
-    }
+async function attachOptionalAuth(req, _res, next) {
+  const { token } = extractBearerOrCookieToken(req);
+  if (!token) {
+    next();
+    return;
+  }
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const doc = await ensureUserProfileDoc(
+      {
+        uid: decoded.uid,
+        email: decoded.email,
+        displayName: decoded.name || void 0,
+        photoURL: decoded.picture
+      },
+      token
+    );
+    req.firebaseUser = decoded;
+    req.user = toUserDTO(doc);
+    req.idToken = token;
+  } catch {
   }
   next();
 }
-function requireAuth(req, res, next) {
-  const { token, viaCookie } = extractSessionToken(req);
+async function requireAuth(req, res, next) {
+  const { token, viaCookie } = extractBearerOrCookieToken(req);
   if (!token) {
-    res.status(401).json({ error: "Authentication required. Please sign in." });
+    res.status(401).json({ error: "Authentication required. Please continue with Google." });
     return;
   }
   if (viaCookie && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
@@ -869,25 +1286,35 @@ function requireAuth(req, res, next) {
       return;
     }
   }
-  const tokenHash = hashToken(token);
-  const userRow = getSessionUser(getDb(), tokenHash);
-  if (!userRow) {
-    res.status(401).json({ error: "Session expired or invalid. Please sign in again." });
-    return;
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const doc = await ensureUserProfileDoc(
+      {
+        uid: decoded.uid,
+        email: decoded.email,
+        displayName: decoded.name || void 0,
+        photoURL: decoded.picture
+      },
+      token
+    );
+    req.firebaseUser = decoded;
+    req.user = toUserDTO(doc);
+    req.idToken = token;
+    next();
+  } catch (err) {
+    if (err instanceof FirebaseAuthError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    if (err instanceof FirestoreRepoError) {
+      const status = err.httpStatus === 401 ? 401 : err.httpStatus === 403 ? 403 : 502;
+      res.status(status).json({ error: err.message });
+      return;
+    }
+    res.status(401).json({ error: "Authentication verification failed. Please sign in with Google again." });
   }
-  req.user = toUserDTO(userRow);
-  req.sessionTokenHash = tokenHash;
-  next();
 }
 function revokeCurrentSession(req, res) {
-  if (req.sessionTokenHash) {
-    deleteSession(getDb(), req.sessionTokenHash);
-  } else {
-    const { token } = extractSessionToken(req);
-    if (token) {
-      deleteSession(getDb(), hashToken(token));
-    }
-  }
   clearSessionCookie(req, res);
 }
 var authAttempts = /* @__PURE__ */ new Map();
@@ -895,7 +1322,7 @@ function rateLimitAuth(req, res, next) {
   const ip = req.ip || req.socket.remoteAddress || "unknown";
   const now = Date.now();
   const windowMs = 6e4;
-  const maxRequests = 25;
+  const maxRequests = 40;
   const list = (authAttempts.get(ip) || []).filter((t) => now - t < windowMs);
   if (list.length >= maxRequests) {
     res.status(429).json({ error: "Too many authentication attempts. Please wait a minute." });
@@ -2131,13 +2558,88 @@ async function requestProviderMove(req) {
 var MAX_MOVE_ATTEMPTS = 3;
 var NETWORK_RETRY_DELAY_MS = 2e3;
 var MAX_NETWORK_RETRIES = 1;
+var TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1e3;
 var runners = /* @__PURE__ */ new Map();
+var startingLocks = /* @__PURE__ */ new Set();
 var rooms = /* @__PURE__ */ new Map();
 function getSpectatorCount(matchId) {
   return rooms.get(matchId)?.size ?? 0;
 }
 function getThinkingState(matchId) {
   return runners.get(matchId)?.thinking ?? null;
+}
+function hasActiveRunner(matchId) {
+  const runner = runners.get(matchId);
+  return Boolean(runner && !runner.paused && !runner.aborted);
+}
+function getJwtExpiryMs(token) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return Date.now() + 50 * 60 * 1e3;
+    const payloadJson = Buffer.from(parts[1], "base64url").toString("utf8");
+    const payload = JSON.parse(payloadJson);
+    if (typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
+      return payload.exp * 1e3;
+    }
+  } catch {
+  }
+  return Date.now() + 50 * 60 * 1e3;
+}
+function wipeRunnerTokens(runner) {
+  runner.refreshToken = null;
+}
+function updateOwnerTokenForRunners(uid, idToken, refreshToken) {
+  if (!uid || !idToken) return;
+  const expiresAtMs = getJwtExpiryMs(idToken);
+  for (const runner of runners.values()) {
+    if (runner.ownerUid === uid && !runner.paused && !runner.aborted) {
+      runner.idToken = idToken;
+      runner.idTokenExpiresAtMs = expiresAtMs;
+      if (refreshToken && refreshToken.length >= 20) {
+        runner.refreshToken = refreshToken;
+      }
+    }
+  }
+}
+function clearOwnerRefreshTokens(uid) {
+  if (!uid) return;
+  for (const runner of runners.values()) {
+    if (runner.ownerUid === uid) {
+      wipeRunnerTokens(runner);
+    }
+  }
+}
+function isUnauthenticatedError(err) {
+  return err instanceof FirestoreRepoError && (err.httpStatus === 401 || err.code === "UNAUTHENTICATED");
+}
+async function ensureFreshRunnerToken(runner, forceRefresh = false) {
+  const needsRefresh = forceRefresh || runner.idTokenExpiresAtMs - Date.now() <= TOKEN_REFRESH_BUFFER_MS;
+  if (!needsRefresh) return true;
+  if (!runner.refreshToken) return !forceRefresh;
+  try {
+    const refreshed = await exchangeFirebaseRefreshToken(runner.refreshToken, runner.ownerUid);
+    runner.idToken = refreshed.idToken;
+    runner.refreshToken = refreshed.refreshToken;
+    runner.idTokenExpiresAtMs = refreshed.expiresAtMs;
+    return true;
+  } catch {
+    wipeRunnerTokens(runner);
+    return false;
+  }
+}
+async function withRunnerAuth(runner, op) {
+  await ensureFreshRunnerToken(runner, false);
+  try {
+    return await op(runner.idToken);
+  } catch (err) {
+    if (isUnauthenticatedError(err) && runner.refreshToken) {
+      const ok = await ensureFreshRunnerToken(runner, true);
+      if (ok) {
+        return await op(runner.idToken);
+      }
+    }
+    throw err;
+  }
 }
 function joinMatchRoom(matchId, ws) {
   let set = rooms.get(matchId);
@@ -2174,7 +2676,8 @@ function broadcast(matchId, event) {
 function enrichMatchDTO(match) {
   return {
     ...match,
-    spectatorCount: getSpectatorCount(match.id)
+    spectatorCount: getSpectatorCount(match.id),
+    runnerActive: hasActiveRunner(match.id)
   };
 }
 function validateAndNormalizeMove(chess, proposed) {
@@ -2244,11 +2747,11 @@ function validateAndNormalizeMove(chess, proposed) {
   }
   return null;
 }
-function rebuildChessForMatch(matchRow, moveRows) {
-  if (moveRows.length === 0) {
-    if (matchRow.current_fen && matchRow.current_fen !== INITIAL_FEN) {
+function rebuildChessForMatch(matchDoc, moveDocs) {
+  if (moveDocs.length === 0) {
+    if (matchDoc.currentFen && matchDoc.currentFen !== INITIAL_FEN) {
       try {
-        return new Chess(matchRow.current_fen);
+        return new Chess(matchDoc.currentFen);
       } catch {
         return new Chess();
       }
@@ -2256,11 +2759,11 @@ function rebuildChessForMatch(matchRow, moveRows) {
     return new Chess();
   }
   const chess = new Chess();
-  for (const mv of moveRows) {
+  for (const mv of moveDocs) {
     try {
       chess.move(mv.san);
     } catch {
-      chess.load(mv.fen_after);
+      chess.load(mv.fenAfter);
     }
   }
   return chess;
@@ -2297,36 +2800,6 @@ function determineGameEnd(chess, maxPlies, plyCount) {
   }
   return null;
 }
-function reconcileMatchIfGameOver(matchId) {
-  const db2 = getDb();
-  const row = findMatchById(db2, matchId);
-  if (!row || row.status === "completed" || row.status === "aborted") {
-    return null;
-  }
-  const moveRows = listMatchMoves(db2, matchId);
-  const chess = rebuildChessForMatch(row, moveRows);
-  const effectivePlies = moveRows.length > 0 ? moveRows.length : row.move_count;
-  const gameEnd = determineGameEnd(chess, row.max_plies, effectivePlies);
-  if (!gameEnd) {
-    return null;
-  }
-  const runner = runners.get(matchId);
-  if (runner) {
-    runner.paused = true;
-    runner.thinking = null;
-  }
-  const done = updateMatchStatusInDb(matchId, {
-    status: "completed",
-    result: gameEnd.result,
-    resultReason: gameEnd.reason,
-    completedAt: row.completed_at ?? (/* @__PURE__ */ new Date()).toISOString(),
-    errorMessage: null,
-    errorMeta: null
-  });
-  broadcast(matchId, { type: "match:thinking", thinking: null });
-  broadcast(matchId, { type: "match:status", match: done });
-  return done;
-}
 function sleep(ms, shouldStop) {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
@@ -2341,36 +2814,58 @@ function sleep(ms, shouldStop) {
     }, step);
   });
 }
-function updateMatchStatusInDb(matchId, fields) {
-  const db2 = getDb();
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const existing = findMatchById(db2, matchId);
-  if (!existing) {
-    throw new Error("Match not found.");
+async function updateMatchStatusInDb(matchId, fields, idToken, expectedUpdateTime) {
+  const patch = {
+    status: fields.status,
+    errorMessage: fields.errorMessage ?? null,
+    errorMeta: fields.errorMeta ?? null
+  };
+  if (fields.result !== void 0) patch.result = fields.result;
+  if (fields.resultReason !== void 0) patch.resultReason = fields.resultReason;
+  if (fields.startedAt !== void 0) patch.startedAt = fields.startedAt;
+  if (fields.completedAt !== void 0) patch.completedAt = fields.completedAt;
+  const updated = await updateMatchFields(matchId, patch, idToken, {
+    expectedUpdateTime
+  });
+  return enrichMatchDTO(toMatchDTO(updated.doc));
+}
+async function reconcileMatchIfGameOver(matchId, idToken) {
+  const existing = await findMatchById(matchId, idToken);
+  if (!existing || existing.doc.status === "completed" || existing.doc.status === "aborted") {
+    return null;
   }
-  db2.prepare(
-    `UPDATE matches
-     SET status = ?,
-         error_message = ?,
-         error_meta_json = ?,
-         result = COALESCE(?, result),
-         result_reason = COALESCE(?, result_reason),
-         started_at = COALESCE(?, started_at),
-         completed_at = COALESCE(?, completed_at),
-         updated_at = ?
-     WHERE id = ?`
-  ).run(
-    fields.status,
-    fields.errorMessage ?? null,
-    fields.errorMeta ? JSON.stringify(fields.errorMeta) : null,
-    fields.result ?? null,
-    fields.resultReason ?? null,
-    fields.startedAt ?? null,
-    fields.completedAt ?? null,
-    now,
-    matchId
+  if (!idToken) {
+    return null;
+  }
+  const moveDocs = await listMatchMoves(matchId, idToken);
+  const chess = rebuildChessForMatch(existing.doc, moveDocs);
+  const effectivePlies = moveDocs.length > 0 ? moveDocs.length : existing.doc.moveCount;
+  const gameEnd = determineGameEnd(chess, existing.doc.maxPlies, effectivePlies);
+  if (!gameEnd) {
+    return null;
+  }
+  const runner = runners.get(matchId);
+  if (runner) {
+    runner.paused = true;
+    runner.thinking = null;
+    wipeRunnerTokens(runner);
+  }
+  const done = await updateMatchStatusInDb(
+    matchId,
+    {
+      status: "completed",
+      result: gameEnd.result,
+      resultReason: gameEnd.reason,
+      completedAt: existing.doc.completedAt ?? (/* @__PURE__ */ new Date()).toISOString(),
+      errorMessage: null,
+      errorMeta: null
+    },
+    idToken,
+    existing.updateTime
   );
-  return enrichMatchDTO(toMatchDTO(findMatchById(db2, matchId)));
+  broadcast(matchId, { type: "match:thinking", thinking: null });
+  broadcast(matchId, { type: "match:status", match: done });
+  return done;
 }
 function buildErrorMetaFromError(err, color, provider, model, apiKey) {
   const apiError = err instanceof ProviderApiError ? err : classifyProviderError({
@@ -2384,29 +2879,31 @@ function buildErrorMetaFromError(err, color, provider, model, apiKey) {
     color,
     provider: apiError.provider,
     model: apiError.model,
-    quotaLimit: apiError.quotaLimit,
-    retryAfterMs: apiError.retryAfterMs,
-    retryAt: apiError.retryAt,
-    isDailyQuota: apiError.isDailyQuota
+    quotaLimit: apiError.quotaLimit ?? null,
+    retryAfterMs: typeof apiError.retryAfterMs === "number" && Number.isFinite(apiError.retryAfterMs) ? Math.max(0, Math.round(apiError.retryAfterMs)) : null,
+    retryAt: apiError.retryAt ?? null,
+    isDailyQuota: Boolean(apiError.isDailyQuota)
   };
   return { error: apiError, meta };
 }
-function promoteFallbackForSide(matchRow, color) {
-  const db2 = getDb();
+async function promoteFallbackForSide(matchDoc, color, runner, expectedUpdateTime) {
   const isWhite = color === "w";
-  const currentConnId = isWhite ? matchRow.white_connection_id : matchRow.black_connection_id;
-  const currentProvider = isWhite ? matchRow.white_provider : matchRow.black_provider;
-  const currentModel = isWhite ? matchRow.white_model : matchRow.black_model;
-  const fbConnId = isWhite ? matchRow.white_fallback_connection_id : matchRow.black_fallback_connection_id;
-  const fbProvider = isWhite ? matchRow.white_fallback_provider : matchRow.black_fallback_provider;
-  const fbModel = isWhite ? matchRow.white_fallback_model : matchRow.black_fallback_model;
+  const currentConnId = isWhite ? matchDoc.whiteConnectionId : matchDoc.blackConnectionId;
+  const currentProvider = isWhite ? matchDoc.whiteProvider : matchDoc.blackProvider;
+  const currentModel = isWhite ? matchDoc.whiteModel : matchDoc.blackModel;
+  const fbConnId = isWhite ? matchDoc.whiteFallbackConnectionId : matchDoc.blackFallbackConnectionId;
+  const fbProvider = isWhite ? matchDoc.whiteFallbackProvider : matchDoc.blackFallbackProvider;
+  const fbModel = isWhite ? matchDoc.whiteFallbackModel : matchDoc.blackFallbackModel;
   if (!fbConnId || !fbModel) {
     return { promoted: false, reason: "No fallback configured." };
   }
   if (fbConnId === currentConnId && fbModel === currentModel) {
     return { promoted: false, reason: "Fallback matches the active model." };
   }
-  const fbConn = findConnectionByIdForUser(db2, fbConnId, matchRow.user_id);
+  const fbConn = await withRunnerAuth(
+    runner,
+    (tok) => findConnectionByIdForUser(matchDoc.userId, fbConnId, tok)
+  );
   if (!fbConn) {
     return { promoted: false, reason: "Configured fallback connection is no longer available." };
   }
@@ -2418,140 +2915,198 @@ function promoteFallbackForSide(matchRow, color) {
       reason: "Configured fallback API key could not be decrypted. Re-save it in Providers."
     };
   }
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  if (isWhite) {
-    db2.prepare(
-      `UPDATE matches
-       SET white_connection_id = ?,
-           white_provider = ?,
-           white_model = ?,
-           white_label = ?,
-           white_fallback_connection_id = NULL,
-           white_fallback_provider = NULL,
-           white_fallback_model = NULL,
-           white_fallback_label = NULL,
-           error_message = NULL,
-           error_meta_json = NULL,
-           updated_at = ?
-       WHERE id = ?`
-    ).run(fbConn.id, fbConn.provider, fbModel, fbConn.label, now, matchRow.id);
-  } else {
-    db2.prepare(
-      `UPDATE matches
-       SET black_connection_id = ?,
-           black_provider = ?,
-           black_model = ?,
-           black_label = ?,
-           black_fallback_connection_id = NULL,
-           black_fallback_provider = NULL,
-           black_fallback_model = NULL,
-           black_fallback_label = NULL,
-           error_message = NULL,
-           error_meta_json = NULL,
-           updated_at = ?
-       WHERE id = ?`
-    ).run(fbConn.id, fbConn.provider, fbModel, fbConn.label, now, matchRow.id);
-  }
-  const updatedMatch = enrichMatchDTO(toMatchDTO(findMatchById(db2, matchRow.id)));
+  const patch = isWhite ? {
+    whiteConnectionId: fbConn.id,
+    whiteProvider: fbConn.provider,
+    whiteModel: fbModel,
+    whiteLabel: fbConn.label,
+    whiteFallbackConnectionId: null,
+    whiteFallbackProvider: null,
+    whiteFallbackModel: null,
+    whiteFallbackLabel: null,
+    errorMessage: null,
+    errorMeta: null
+  } : {
+    blackConnectionId: fbConn.id,
+    blackProvider: fbConn.provider,
+    blackModel: fbModel,
+    blackLabel: fbConn.label,
+    blackFallbackConnectionId: null,
+    blackFallbackProvider: null,
+    blackFallbackModel: null,
+    blackFallbackLabel: null,
+    errorMessage: null,
+    errorMeta: null
+  };
+  const updated = await withRunnerAuth(
+    runner,
+    (tok) => updateMatchFields(matchDoc.id, patch, tok, { expectedUpdateTime })
+  );
   return {
     promoted: true,
     fromProvider: currentProvider,
     fromModel: currentModel,
     toProvider: fbProvider ?? fbConn.provider,
     toModel: fbModel,
-    updatedMatch
+    updatedMatch: enrichMatchDTO(toMatchDTO(updated.doc))
   };
 }
-function startOrResumeMatch(matchId) {
-  const db2 = getDb();
-  const row = findMatchById(db2, matchId);
-  if (!row) throw new Error("Match not found.");
-  if (row.status === "completed" || row.status === "aborted") {
-    throw new Error(`Match is already ${row.status} and cannot be resumed.`);
+async function startOrResumeMatch(matchId, idToken, refreshToken) {
+  if (startingLocks.has(matchId)) {
+    const current = await findMatchById(matchId, idToken);
+    if (!current) throw new Error("Match not found.");
+    return enrichMatchDTO(toMatchDTO(current.doc));
   }
-  const finalized = reconcileMatchIfGameOver(matchId);
-  if (finalized) {
-    return finalized;
-  }
-  if (!row.white_connection_id || !row.black_connection_id) {
-    throw new Error("Both AI provider connections must still exist to run this match.");
-  }
-  const existingRunner = runners.get(matchId);
-  if (existingRunner && existingRunner.promise && !existingRunner.paused && !existingRunner.aborted) {
-    return enrichMatchDTO(toMatchDTO(row));
-  }
-  const runner = {
-    paused: false,
-    aborted: false,
-    inFlight: false,
-    thinking: null,
-    promise: null
-  };
-  runners.set(matchId, runner);
-  const startedAt = row.started_at || (/* @__PURE__ */ new Date()).toISOString();
-  const updated = updateMatchStatusInDb(matchId, {
-    status: "running",
-    errorMessage: null,
-    errorMeta: null,
-    startedAt
-  });
-  broadcast(matchId, { type: "match:status", match: updated });
-  runner.promise = runMatchLoop(matchId, runner).finally(() => {
-    runner.inFlight = false;
-    runner.thinking = null;
-    if (runners.get(matchId) === runner) {
-      broadcast(matchId, { type: "match:thinking", thinking: null });
-      runners.delete(matchId);
+  const preExisting = runners.get(matchId);
+  if (preExisting && preExisting.promise && !preExisting.paused && !preExisting.aborted) {
+    preExisting.idToken = idToken;
+    preExisting.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+    if (refreshToken && refreshToken.length >= 20) {
+      preExisting.refreshToken = refreshToken;
     }
-  });
-  return updated;
+    const current = await findMatchById(matchId, idToken);
+    if (!current) throw new Error("Match not found.");
+    return enrichMatchDTO(toMatchDTO(current.doc));
+  }
+  startingLocks.add(matchId);
+  try {
+    const found = await findMatchById(matchId, idToken);
+    if (!found) throw new Error("Match not found.");
+    const doc = found.doc;
+    if (doc.status === "completed" || doc.status === "aborted") {
+      throw new Error(`Match is already ${doc.status} and cannot be resumed.`);
+    }
+    const finalized = await reconcileMatchIfGameOver(matchId, idToken);
+    if (finalized) {
+      return finalized;
+    }
+    if (!doc.whiteConnectionId || !doc.blackConnectionId) {
+      throw new Error("Both AI provider connections must still exist to run this match.");
+    }
+    const existingRunner = runners.get(matchId);
+    if (existingRunner && existingRunner.promise && !existingRunner.paused && !existingRunner.aborted) {
+      existingRunner.idToken = idToken;
+      existingRunner.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+      if (refreshToken && refreshToken.length >= 20) {
+        existingRunner.refreshToken = refreshToken;
+      }
+      return enrichMatchDTO(toMatchDTO(doc));
+    }
+    const runner = {
+      ownerUid: doc.userId,
+      idToken,
+      idTokenExpiresAtMs: getJwtExpiryMs(idToken),
+      refreshToken: refreshToken && refreshToken.length >= 20 ? refreshToken : null,
+      paused: false,
+      aborted: false,
+      inFlight: false,
+      thinking: null,
+      promise: null
+    };
+    runners.set(matchId, runner);
+    const startedAt = doc.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+    let updated;
+    try {
+      updated = await updateMatchStatusInDb(
+        matchId,
+        {
+          status: "running",
+          errorMessage: null,
+          errorMeta: null,
+          startedAt
+        },
+        idToken,
+        found.updateTime
+      );
+    } catch (err) {
+      wipeRunnerTokens(runner);
+      if (runners.get(matchId) === runner) {
+        runners.delete(matchId);
+      }
+      throw err;
+    }
+    broadcast(matchId, { type: "match:status", match: updated });
+    runner.promise = runMatchLoop(matchId, runner).catch((err) => {
+      if (isUnauthenticatedError(err)) {
+        broadcast(matchId, {
+          type: "match:error",
+          message: "Your match session could not be refreshed automatically. Your latest move is safely saved in Cloud Firestore \u2014 reopen the match and click Resume Match.",
+          errorMeta: null,
+          match: { ...updated, runnerActive: false }
+        });
+      }
+    }).finally(() => {
+      runner.inFlight = false;
+      runner.thinking = null;
+      wipeRunnerTokens(runner);
+      if (runners.get(matchId) === runner) {
+        broadcast(matchId, { type: "match:thinking", thinking: null });
+        runners.delete(matchId);
+      }
+    });
+    return updated;
+  } finally {
+    startingLocks.delete(matchId);
+  }
 }
-function pauseMatch(matchId) {
-  const db2 = getDb();
-  const existing = findMatchById(db2, matchId);
+async function pauseMatch(matchId, idToken) {
+  const existing = await findMatchById(matchId, idToken);
   if (!existing) {
     throw new Error("Match not found.");
   }
-  if (existing.status === "completed" || existing.status === "aborted") {
-    return enrichMatchDTO(toMatchDTO(existing));
+  if (existing.doc.status === "completed" || existing.doc.status === "aborted") {
+    return enrichMatchDTO(toMatchDTO(existing.doc));
   }
   const runner = runners.get(matchId);
   if (runner) {
     runner.paused = true;
     runner.thinking = null;
+    runner.idToken = idToken;
+    runner.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+    wipeRunnerTokens(runner);
   }
-  const updated = updateMatchStatusInDb(matchId, {
-    status: "paused",
-    errorMessage: null,
-    errorMeta: null
-  });
+  const updated = await updateMatchStatusInDb(
+    matchId,
+    {
+      status: "paused",
+      errorMessage: null,
+      errorMeta: null
+    },
+    idToken
+  );
   broadcast(matchId, { type: "match:thinking", thinking: null });
   broadcast(matchId, { type: "match:status", match: updated });
   return updated;
 }
-function abortMatch(matchId) {
-  const db2 = getDb();
-  const existing = findMatchById(db2, matchId);
+async function abortMatch(matchId, idToken) {
+  const existing = await findMatchById(matchId, idToken);
   if (!existing) {
     throw new Error("Match not found.");
   }
-  if (existing.status === "completed" || existing.status === "aborted") {
-    return enrichMatchDTO(toMatchDTO(existing));
+  if (existing.doc.status === "completed" || existing.doc.status === "aborted") {
+    return enrichMatchDTO(toMatchDTO(existing.doc));
   }
   const runner = runners.get(matchId);
   if (runner) {
     runner.aborted = true;
     runner.thinking = null;
+    runner.idToken = idToken;
+    runner.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+    wipeRunnerTokens(runner);
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  const updated = updateMatchStatusInDb(matchId, {
-    status: "aborted",
-    result: null,
-    resultReason: "Match ended by host.",
-    completedAt: now,
-    errorMessage: null,
-    errorMeta: null
-  });
+  const updated = await updateMatchStatusInDb(
+    matchId,
+    {
+      status: "aborted",
+      result: null,
+      resultReason: "Match ended by host.",
+      completedAt: now,
+      errorMessage: null,
+      errorMeta: null
+    },
+    idToken
+  );
   broadcast(matchId, { type: "match:thinking", thinking: null });
   broadcast(matchId, { type: "match:status", match: updated });
   return updated;
@@ -2559,33 +3114,42 @@ function abortMatch(matchId) {
 function stopAllActiveMatches() {
   for (const runner of runners.values()) {
     runner.paused = true;
+    wipeRunnerTokens(runner);
   }
 }
 async function runMatchLoop(matchId, runner) {
-  const db2 = getDb();
   const fallbackUsedByPly = /* @__PURE__ */ new Map();
   while (!runner.paused && !runner.aborted && runners.get(matchId) === runner) {
-    const matchRow = findMatchById(db2, matchId);
-    if (!matchRow || matchRow.status !== "running") {
+    const matchWithMeta = await withRunnerAuth(runner, (tok) => findMatchById(matchId, tok));
+    if (!matchWithMeta || matchWithMeta.doc.status !== "running") {
       return;
     }
-    const moveRows = listMatchMoves(db2, matchId);
-    const chess = rebuildChessForMatch(matchRow, moveRows);
-    const effectivePlies = moveRows.length > 0 ? moveRows.length : matchRow.move_count;
-    const gameEnd = determineGameEnd(chess, matchRow.max_plies, effectivePlies);
+    const matchDoc = matchWithMeta.doc;
+    const moveDocs = await withRunnerAuth(runner, (tok) => listMatchMoves(matchId, tok));
+    const chess = rebuildChessForMatch(matchDoc, moveDocs);
+    const effectivePlies = moveDocs.length > 0 ? moveDocs.length : matchDoc.moveCount;
+    const gameEnd = determineGameEnd(chess, matchDoc.maxPlies, effectivePlies);
     if (gameEnd || chess.isGameOver() || chess.moves().length === 0) {
       const finalEnd = gameEnd ?? {
         result: "1/2-1/2",
         reason: "Draw by chess rules."
       };
-      const done = updateMatchStatusInDb(matchId, {
-        status: "completed",
-        result: finalEnd.result,
-        resultReason: finalEnd.reason,
-        completedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        errorMessage: null,
-        errorMeta: null
-      });
+      const done = await withRunnerAuth(
+        runner,
+        (tok) => updateMatchStatusInDb(
+          matchId,
+          {
+            status: "completed",
+            result: finalEnd.result,
+            resultReason: finalEnd.reason,
+            completedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            errorMessage: null,
+            errorMeta: null
+          },
+          tok,
+          matchWithMeta.updateTime
+        )
+      );
       runner.paused = true;
       runner.thinking = null;
       broadcast(matchId, { type: "match:thinking", thinking: null });
@@ -2593,27 +3157,34 @@ async function runMatchLoop(matchId, runner) {
       return;
     }
     const color = chess.turn();
-    const plyKey = `${moveRows.length}:${color}`;
-    const connectionId = color === "w" ? matchRow.white_connection_id : matchRow.black_connection_id;
-    const provider = color === "w" ? matchRow.white_provider : matchRow.black_provider;
-    const model = color === "w" ? matchRow.white_model : matchRow.black_model;
-    const label = color === "w" ? matchRow.white_label : matchRow.black_label;
+    const plyKey = `${moveDocs.length}:${color}`;
+    const connectionId = color === "w" ? matchDoc.whiteConnectionId : matchDoc.blackConnectionId;
+    const provider = color === "w" ? matchDoc.whiteProvider : matchDoc.blackProvider;
+    const model = color === "w" ? matchDoc.whiteModel : matchDoc.blackModel;
+    const label = color === "w" ? matchDoc.whiteLabel : matchDoc.blackLabel;
     const sideName = color === "w" ? "White" : "Black";
     if (!connectionId) {
-      const errored = updateMatchStatusInDb(matchId, {
-        status: "error",
-        errorMessage: `${sideName} AI provider connection was removed.`,
-        errorMeta: {
-          kind: "auth",
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false
-        }
-      });
+      const errored = await withRunnerAuth(
+        runner,
+        (tok) => updateMatchStatusInDb(
+          matchId,
+          {
+            status: "error",
+            errorMessage: `${sideName} AI provider connection was removed.`,
+            errorMeta: {
+              kind: "auth",
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false
+            }
+          },
+          tok
+        )
+      );
       broadcast(matchId, {
         type: "match:error",
         message: errored.errorMessage,
@@ -2622,22 +3193,32 @@ async function runMatchLoop(matchId, runner) {
       });
       return;
     }
-    const connRow = findConnectionByIdForUser(db2, connectionId, matchRow.user_id);
-    if (!connRow) {
-      const errored = updateMatchStatusInDb(matchId, {
-        status: "error",
-        errorMessage: `${sideName} provider connection is unavailable for this account.`,
-        errorMeta: {
-          kind: "auth",
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false
-        }
-      });
+    const connDoc = await withRunnerAuth(
+      runner,
+      (tok) => findConnectionByIdForUser(matchDoc.userId, connectionId, tok)
+    );
+    if (!connDoc) {
+      const errored = await withRunnerAuth(
+        runner,
+        (tok) => updateMatchStatusInDb(
+          matchId,
+          {
+            status: "error",
+            errorMessage: `${sideName} provider connection is unavailable for this account.`,
+            errorMeta: {
+              kind: "auth",
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false
+            }
+          },
+          tok
+        )
+      );
       broadcast(matchId, {
         type: "match:error",
         message: errored.errorMessage,
@@ -2648,22 +3229,29 @@ async function runMatchLoop(matchId, runner) {
     }
     let apiKey;
     try {
-      apiKey = resolveConnectionApiKey(connRow);
+      apiKey = resolveConnectionApiKey(connDoc);
     } catch {
-      const errored = updateMatchStatusInDb(matchId, {
-        status: "error",
-        errorMessage: "Could not decrypt the stored API key. If the server restarted without ENCRYPTION_KEY set, re-save the key in Providers.",
-        errorMeta: {
-          kind: "auth",
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false
-        }
-      });
+      const errored = await withRunnerAuth(
+        runner,
+        (tok) => updateMatchStatusInDb(
+          matchId,
+          {
+            status: "error",
+            errorMessage: "Could not decrypt the stored API key. If the server restarted without ENCRYPTION_KEY set, re-save the key in Providers.",
+            errorMeta: {
+              kind: "auth",
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false
+            }
+          },
+          tok
+        )
+      );
       broadcast(matchId, {
         type: "match:error",
         message: errored.errorMessage,
@@ -2706,14 +3294,14 @@ async function runMatchLoop(matchId, runner) {
           pgn: chess.pgn(),
           legalMoves,
           inCheck: chess.inCheck(),
-          ply: moveRows.length,
+          ply: moveDocs.length,
           lastErrorFeedback,
-          baseUrl: connRow.base_url ?? null,
-          customLabel: connRow.label
+          baseUrl: connDoc.baseUrl ?? null,
+          customLabel: connDoc.label
         });
         totalLatencyMs += proposal.latencyMs;
         if (runner.paused || runner.aborted || runners.get(matchId) !== runner) return;
-        const sandbox = rebuildChessForMatch(matchRow, moveRows);
+        const sandbox = rebuildChessForMatch(matchDoc, moveDocs);
         const validated = validateAndNormalizeMove(sandbox, proposal.move);
         if (validated) {
           acceptedMove = validated;
@@ -2750,7 +3338,12 @@ async function runMatchLoop(matchId, runner) {
         const isQuotaOrRateLimit = apiError.kind === "quota_exhausted" || apiError.kind === "rate_limit";
         const isFatalProviderError = isQuotaOrRateLimit || apiError.kind === "auth" || apiError.kind === "not_found" || apiError.kind === "bad_request" || isNetworkError;
         if (isQuotaOrRateLimit && !fallbackUsedByPly.has(plyKey)) {
-          const promoted = promoteFallbackForSide(matchRow, color);
+          const promoted = await promoteFallbackForSide(
+            matchDoc,
+            color,
+            runner,
+            matchWithMeta.updateTime
+          );
           if (promoted.promoted) {
             fallbackUsedByPly.set(plyKey, {
               fromProvider: promoted.fromProvider,
@@ -2784,11 +3377,18 @@ async function runMatchLoop(matchId, runner) {
             meta.fallbackModel = priorFallback.toModel;
           }
           const finalMessage = priorFallback ? `${cleanMsg} (Automatic fallback from ${priorFallback.fromModel} also hit an error.)` : cleanMsg;
-          const errored = updateMatchStatusInDb(matchId, {
-            status: "error",
-            errorMessage: finalMessage,
-            errorMeta: meta
-          });
+          const errored = await withRunnerAuth(
+            runner,
+            (tok) => updateMatchStatusInDb(
+              matchId,
+              {
+                status: "error",
+                errorMessage: finalMessage,
+                errorMeta: meta
+              },
+              tok
+            )
+          );
           runner.thinking = null;
           runner.inFlight = false;
           broadcast(matchId, { type: "match:thinking", thinking: null });
@@ -2812,20 +3412,27 @@ async function runMatchLoop(matchId, runner) {
     if (runner.paused || runner.aborted || runners.get(matchId) !== runner) return;
     if (!acceptedMove) {
       const errMsg = `${sideName} (${model}) failed to produce a legal move after ${MAX_MOVE_ATTEMPTS} attempts. Last reason: ${lastErrorFeedback ?? "unknown error"}`;
-      const errored = updateMatchStatusInDb(matchId, {
-        status: "error",
-        errorMessage: errMsg,
-        errorMeta: {
-          kind: "invalid_response",
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false
-        }
-      });
+      const errored = await withRunnerAuth(
+        runner,
+        (tok) => updateMatchStatusInDb(
+          matchId,
+          {
+            status: "error",
+            errorMessage: errMsg,
+            errorMeta: {
+              kind: "invalid_response",
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false
+            }
+          },
+          tok
+        )
+      );
       broadcast(matchId, {
         type: "match:error",
         message: errMsg,
@@ -2834,66 +3441,56 @@ async function runMatchLoop(matchId, runner) {
       });
       return;
     }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const nextPly = moveRows.length + 1;
+    const nextPly = moveDocs.length + 1;
     const moveId = generateId();
-    const endAfterMove = determineGameEnd(chess, matchRow.max_plies, nextPly);
-    const commitTx = db2.transaction(() => {
-      db2.prepare(
-        `INSERT INTO moves (
-          id, match_id, ply, color, san, uci, from_sq, to_sq, promotion,
-          fen_after, provider, model, latency_ms, attempts, rationale, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        moveId,
-        matchId,
-        nextPly,
-        color,
-        acceptedMove.san,
-        acceptedMove.uci,
-        acceptedMove.from,
-        acceptedMove.to,
-        acceptedMove.promotion,
-        acceptedMove.fenAfter,
-        provider,
-        model,
-        totalLatencyMs,
-        attemptsUsed,
-        chosenRationale,
-        now
+    const endAfterMove = determineGameEnd(chess, matchDoc.maxPlies, nextPly);
+    let committed;
+    try {
+      committed = await withRunnerAuth(
+        runner,
+        (tok) => commitMoveAndMatchAtomically({
+          matchId,
+          move: {
+            id: moveId,
+            matchId,
+            ply: nextPly,
+            color,
+            san: acceptedMove.san,
+            uci: acceptedMove.uci,
+            fromSq: acceptedMove.from,
+            toSq: acceptedMove.to,
+            promotion: acceptedMove.promotion,
+            fenAfter: acceptedMove.fenAfter,
+            provider,
+            model,
+            latencyMs: totalLatencyMs,
+            attempts: attemptsUsed,
+            rationale: chosenRationale
+          },
+          matchUpdate: {
+            currentFen: acceptedMove.fenAfter,
+            pgn: chess.pgn(),
+            turn: chess.turn(),
+            moveCount: nextPly,
+            status: endAfterMove ? "completed" : "running",
+            result: endAfterMove ? endAfterMove.result : null,
+            resultReason: endAfterMove ? endAfterMove.reason : null,
+            completedAt: endAfterMove ? (/* @__PURE__ */ new Date()).toISOString() : null,
+            errorMessage: null,
+            errorMeta: null
+          },
+          expectedMatchUpdateTime: matchWithMeta.updateTime,
+          idToken: tok
+        })
       );
-      db2.prepare(
-        `UPDATE matches
-         SET current_fen = ?,
-             pgn = ?,
-             turn = ?,
-             move_count = ?,
-             status = ?,
-             result = ?,
-             result_reason = ?,
-             completed_at = ?,
-             error_message = NULL,
-             error_meta_json = NULL,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(
-        acceptedMove.fenAfter,
-        chess.pgn(),
-        chess.turn(),
-        nextPly,
-        endAfterMove ? "completed" : "running",
-        endAfterMove ? endAfterMove.result : null,
-        endAfterMove ? endAfterMove.reason : null,
-        endAfterMove ? now : null,
-        now,
-        matchId
-      );
-    });
-    commitTx();
-    const updatedRow = findMatchById(db2, matchId);
-    const moveRow = db2.prepare(`SELECT * FROM moves WHERE id = ?`).get(moveId);
-    const matchDto = enrichMatchDTO(toMatchDTO(updatedRow));
-    const moveDto = toMoveDTO(moveRow);
+    } catch (err) {
+      if (err instanceof FirestoreRepoError && (err.httpStatus === 409 || err.code === "ALREADY_EXISTS" || err.code === "FAILED_PRECONDITION" || err.code === "ABORTED")) {
+        return;
+      }
+      throw err;
+    }
+    const matchDto = enrichMatchDTO(toMatchDTO(committed.match.doc));
+    const moveDto = toMoveDTO(committed.move);
     broadcast(matchId, { type: "match:move", move: moveDto, match: matchDto });
     if (endAfterMove) {
       runner.paused = true;
@@ -2903,7 +3500,7 @@ async function runMatchLoop(matchId, runner) {
       return;
     }
     await sleep(
-      Math.max(250, matchRow.move_delay_ms),
+      Math.max(250, matchDoc.moveDelayMs),
       () => runner.paused || runner.aborted || runners.get(matchId) !== runner
     );
   }
@@ -2912,14 +3509,6 @@ async function runMatchLoop(matchId, runner) {
 // server.ts
 var PORT = Number(process.env.PORT || 3e3);
 var IS_PROD = process.env.NODE_ENV === "production";
-var db = getDb();
-pruneExpiredSessions(db);
-setInterval(() => {
-  try {
-    pruneExpiredSessions(getDb());
-  } catch {
-  }
-}, 1e3 * 60 * 30).unref();
 var app = express();
 app.set("trust proxy", true);
 app.use(express.json({ limit: "1mb" }));
@@ -2929,21 +3518,29 @@ app.use((_req, res, next) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   next();
 });
-var registerSchema = z.object({
-  email: z.string().trim().email("Enter a valid email address.").max(160),
-  displayName: z.string().trim().min(2, "Display name must be at least 2 characters.").max(60),
-  password: z.string().min(8, "Password must be at least 8 characters.").max(128)
+function handleRouteError(res, err, fallbackMessage) {
+  if (err instanceof FirestoreRepoError) {
+    const status = err.httpStatus === 401 ? 401 : err.httpStatus === 403 ? 403 : err.httpStatus === 404 ? 404 : err.httpStatus === 409 || err.code === "ALREADY_EXISTS" || err.code === "FAILED_PRECONDITION" || err.code === "ABORTED" ? 409 : 502;
+    res.status(status).json({ error: err.message });
+    return;
+  }
+  if (err instanceof FirebaseAuthError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
+  res.status(500).json({ error: err instanceof Error ? err.message : fallbackMessage });
+}
+var refreshTokenSchema = z.string().trim().min(20).max(4096).optional();
+var syncSessionSchema = z.object({
+  displayName: z.string().trim().min(2).max(60).optional(),
+  photoURL: z.string().trim().max(500).optional().nullable(),
+  refreshToken: refreshTokenSchema
 });
-var loginSchema = z.object({
-  email: z.string().trim().email("Enter a valid email address.").max(160),
-  password: z.string().min(1, "Password is required.").max(128)
+var startMatchSchema = z.object({
+  refreshToken: refreshTokenSchema
 });
 var updateProfileSchema = z.object({
   displayName: z.string().trim().min(2, "Display name must be at least 2 characters.").max(60)
-});
-var changePasswordSchema = z.object({
-  currentPassword: z.string().min(1, "Current password is required.").max(128),
-  newPassword: z.string().min(8, "New password must be at least 8 characters.").max(128)
 });
 var createConnectionSchema = z.object({
   provider: z.enum(AI_PROVIDERS),
@@ -2972,7 +3569,8 @@ var createMatchSchema = z.object({
   isPublic: z.boolean().optional().default(true),
   moveDelayMs: z.number().int().min(400).max(15e3).optional().default(1200),
   maxPlies: z.number().int().min(20).max(300).optional().default(160),
-  autoStart: z.boolean().optional().default(true)
+  autoStart: z.boolean().optional().default(true),
+  refreshToken: refreshTokenSchema
 });
 var updateMatchPlayersSchema = z.object({
   whiteConnectionId: z.string().uuid("Select a valid White AI connection.").optional(),
@@ -2983,7 +3581,8 @@ var updateMatchPlayersSchema = z.object({
   blackModel: z.string().trim().min(2, "Select or enter a Black model.").max(160).optional(),
   blackFallbackConnectionId: z.string().uuid("Select a valid Black fallback connection.").nullable().optional(),
   blackFallbackModel: z.string().trim().min(2, "Select or enter a Black fallback model.").max(160).nullable().optional(),
-  resume: z.boolean().optional()
+  resume: z.boolean().optional(),
+  refreshToken: refreshTokenSchema
 });
 var updateMatchVisibilitySchema = z.object({
   isPublic: z.boolean()
@@ -2991,7 +3590,10 @@ var updateMatchVisibilitySchema = z.object({
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
-    encryptionKeyConfigured: isEncryptionKeyConfigured()
+    database: "firestore",
+    firestoreConfigured: isFirestoreConfigured(),
+    encryptionKeyConfigured: isEncryptionKeyConfigured(),
+    tokenRefreshReady: true
   });
 });
 app.get("/api/providers", (_req, res) => {
@@ -3022,38 +3624,56 @@ app.get("/api/providers/:provider/models", async (req, res) => {
     });
   }
 });
-app.post("/api/auth/register", rateLimitAuth, (req, res) => {
-  const parsed = registerSchema.safeParse(req.body);
+app.post("/api/auth/session", rateLimitAuth, async (req, res) => {
+  const { token } = extractBearerOrCookieToken(req);
+  if (!token) {
+    res.status(401).json({ error: "Missing Firebase ID token. Please continue with Google." });
+    return;
+  }
+  const parsed = syncSessionSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid registration data." });
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid profile payload." });
     return;
   }
-  const { email, displayName, password } = parsed.data;
-  if (findUserByEmail(db, email)) {
-    res.status(409).json({ error: "An account with this email already exists." });
-    return;
+  try {
+    const decoded = await verifyFirebaseGoogleIdToken(token);
+    const hasCustomDisplayName = Boolean(parsed.data.displayName);
+    const doc = await ensureUserProfileDoc(
+      {
+        uid: decoded.uid,
+        email: decoded.email,
+        displayName: parsed.data.displayName || decoded.name || void 0,
+        photoURL: parsed.data.photoURL && parsed.data.photoURL.startsWith("https://") ? parsed.data.photoURL : decoded.picture,
+        syncDisplayName: hasCustomDisplayName
+      },
+      token
+    );
+    updateOwnerTokenForRunners(decoded.uid, token, parsed.data.refreshToken);
+    if (hasCustomDisplayName) {
+      void syncOwnerNameAcrossMatches(decoded.uid, doc.displayName, token).catch(() => {
+      });
+    }
+    setIdTokenCookie(req, res, token);
+    res.json({
+      user: toUserDTO(doc),
+      encryptionKeyConfigured: isEncryptionKeyConfigured()
+    });
+  } catch (err) {
+    if (err instanceof FirebaseAuthError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    if (err instanceof FirestoreRepoError) {
+      handleRouteError(res, err, "Failed to sync user profile with Firestore.");
+      return;
+    }
+    res.status(401).json({ error: "Failed to verify Google sign-in session." });
   }
-  const passwordHash = hashPassword(password);
-  const userRow = createUser(db, email, displayName, passwordHash);
-  const token = issueSession(req, res, userRow.id);
-  res.status(201).json({ user: toUserDTO(userRow), token });
 });
-app.post("/api/auth/login", rateLimitAuth, (req, res) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid login data." });
-    return;
+app.post("/api/auth/logout", attachOptionalAuth, (req, res) => {
+  if (req.user?.id) {
+    clearOwnerRefreshTokens(req.user.id);
   }
-  const { email, password } = parsed.data;
-  const userRow = findUserByEmail(db, email);
-  if (!userRow || !verifyPassword(password, userRow.password_hash)) {
-    res.status(401).json({ error: "Incorrect email or password." });
-    return;
-  }
-  const token = issueSession(req, res, userRow.id);
-  res.json({ user: toUserDTO(userRow), token });
-});
-app.post("/api/auth/logout", (req, res) => {
   revokeCurrentSession(req, res);
   res.json({ ok: true });
 });
@@ -3062,64 +3682,59 @@ app.get("/api/auth/me", attachOptionalAuth, (req, res) => {
     res.json({ user: null, encryptionKeyConfigured: isEncryptionKeyConfigured() });
     return;
   }
+  if (req.idToken) {
+    updateOwnerTokenForRunners(req.user.id, req.idToken);
+  }
   res.json({ user: req.user, encryptionKeyConfigured: isEncryptionKeyConfigured() });
 });
-app.patch("/api/account/profile", requireAuth, (req, res) => {
+app.patch("/api/account/profile", requireAuth, async (req, res) => {
   const parsed = updateProfileSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid profile data." });
     return;
   }
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  db.prepare(`UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?`).run(
-    parsed.data.displayName,
-    now,
-    req.user.id
-  );
-  const updated = findUserById(db, req.user.id);
-  res.json({ user: toUserDTO(updated) });
-});
-app.patch("/api/account/password", requireAuth, (req, res) => {
-  const parsed = changePasswordSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid password input." });
-    return;
+  try {
+    const uid = req.user.id;
+    const idToken = req.idToken;
+    updateOwnerTokenForRunners(uid, idToken);
+    const updated = await updateUserDisplayNameDoc(uid, parsed.data.displayName, idToken);
+    await syncOwnerNameAcrossMatches(uid, updated.displayName, idToken);
+    res.json({ user: toUserDTO(updated) });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to update username in Firestore.");
   }
-  const userRow = findUserById(db, req.user.id);
-  if (!verifyPassword(parsed.data.currentPassword, userRow.password_hash)) {
-    res.status(400).json({ error: "Current password is incorrect." });
-    return;
-  }
-  const newHash = hashPassword(parsed.data.newPassword);
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(
-    newHash,
-    now,
-    req.user.id
-  );
-  deleteUserSessions(db, req.user.id, req.sessionTokenHash);
-  res.json({ ok: true });
 });
-app.delete("/api/account", requireAuth, (req, res) => {
-  const userMatches = listUserMatches(db, req.user.id, 500);
-  for (const m of userMatches) {
-    if (m.status === "running") {
-      try {
-        abortMatch(m.id);
-      } catch {
+app.delete("/api/account", requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.id;
+    const idToken = req.idToken;
+    const userMatches = await listUserMatches(uid, idToken, 200);
+    for (const m of userMatches) {
+      if (m.status === "running") {
+        try {
+          await abortMatch(m.id, idToken);
+        } catch {
+        }
       }
     }
+    await deleteAllUserData(uid, idToken);
+    revokeCurrentSession(req, res);
+    res.json({ ok: true });
+  } catch (err) {
+    handleRouteError(res, err, "Failed to delete RookArena data.");
   }
-  db.prepare(`DELETE FROM users WHERE id = ?`).run(req.user.id);
-  revokeCurrentSession(req, res);
-  res.json({ ok: true });
 });
-app.get("/api/connections", requireAuth, (req, res) => {
-  const rows = listUserConnections(db, req.user.id);
-  res.json({
-    connections: rows.map(toConnectionDTO),
-    encryptionKeyConfigured: isEncryptionKeyConfigured()
-  });
+app.get("/api/connections", requireAuth, async (req, res) => {
+  try {
+    updateOwnerTokenForRunners(req.user.id, req.idToken);
+    const docs = await listUserConnections(req.user.id, req.idToken);
+    res.json({
+      connections: docs.map(toConnectionDTO),
+      encryptionKeyConfigured: isEncryptionKeyConfigured()
+    });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to load AI provider connections.");
+  }
 });
 app.post("/api/connections", requireAuth, async (req, res) => {
   const parsed = createConnectionSchema.safeParse(req.body);
@@ -3153,617 +3768,692 @@ app.post("/api/connections", requireAuth, async (req, res) => {
     res.status(400).json({ error: "Enter a valid API key." });
     return;
   }
-  const encrypted = rawApiKey ? encryptSecret(rawApiKey) : { encryptedKey: "", iv: "", authTag: "" };
-  const keyHint = rawApiKey ? maskApiKey(rawApiKey) : "No key";
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const id = generateId();
-  db.prepare(
-    `INSERT INTO ai_connections (
-      id, user_id, provider, label, base_url, default_model, encrypted_key, iv, auth_tag, key_hint,
-      last_tested_at, last_test_status, last_test_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'untested', NULL, ?, ?)`
-  ).run(
-    id,
-    req.user.id,
-    provider,
-    label,
-    normalizedBaseUrl,
-    defaultModel,
-    encrypted.encryptedKey,
-    encrypted.iv,
-    encrypted.authTag,
-    keyHint,
-    now,
-    now
-  );
-  const created = findConnectionByIdForUser(db, id, req.user.id);
-  res.status(201).json({ connection: toConnectionDTO(created) });
+  try {
+    const encrypted = rawApiKey ? encryptSecret(rawApiKey) : { encryptedKey: "", iv: "", authTag: "" };
+    const keyHint = rawApiKey ? maskApiKey(rawApiKey) : "No key";
+    const created = await createConnectionDoc(
+      req.user.id,
+      {
+        provider,
+        label,
+        baseUrl: normalizedBaseUrl,
+        defaultModel,
+        encryptedKey: encrypted.encryptedKey,
+        iv: encrypted.iv,
+        authTag: encrypted.authTag,
+        keyHint
+      },
+      req.idToken
+    );
+    res.status(201).json({ connection: toConnectionDTO(created) });
+  } catch (err) {
+    handleRouteError(res, err, "Failed to save AI provider connection.");
+  }
 });
 app.patch("/api/connections/:id", requireAuth, async (req, res) => {
-  const existing = findConnectionByIdForUser(db, String(req.params.id), req.user.id);
-  if (!existing) {
-    res.status(404).json({ error: "Connection not found." });
-    return;
+  try {
+    const uid = req.user.id;
+    const idToken = req.idToken;
+    const existing = await findConnectionByIdForUser(uid, String(req.params.id), idToken);
+    if (!existing) {
+      res.status(404).json({ error: "Connection not found." });
+      return;
+    }
+    const parsed = updateConnectionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid update data." });
+      return;
+    }
+    const isCustom = existing.provider === "custom";
+    const nextLabel = parsed.data.label ?? existing.label;
+    let nextBaseUrl = existing.baseUrl ?? null;
+    let baseUrlChanged = false;
+    if (isCustom && parsed.data.baseUrl !== void 0) {
+      const rawBaseUrl = (parsed.data.baseUrl ?? "").trim();
+      if (!rawBaseUrl) {
+        res.status(400).json({ error: "API Base URL is required for a Custom Provider." });
+        return;
+      }
+      try {
+        nextBaseUrl = await assertSafeCustomBaseUrl(rawBaseUrl);
+      } catch (err) {
+        if (err instanceof UnsafeUrlError) {
+          res.status(400).json({ error: err.message });
+          return;
+        }
+        res.status(400).json({ error: "Unable to validate the Custom Provider Base URL." });
+        return;
+      }
+      baseUrlChanged = nextBaseUrl !== (existing.baseUrl ?? null);
+    }
+    const nextDefaultModel = isCustom ? parsed.data.defaultModel !== void 0 ? (parsed.data.defaultModel ?? "").trim() || null : existing.defaultModel ?? null : null;
+    const defaultModelChanged = nextDefaultModel !== (existing.defaultModel ?? null);
+    const incomingKey = (parsed.data.apiKey ?? "").trim();
+    let updated;
+    if (incomingKey) {
+      if (!isCustom && incomingKey.length < 10) {
+        res.status(400).json({ error: "Enter a valid API key." });
+        return;
+      }
+      invalidateModelCache(`conn:${existing.id}`);
+      const encrypted = encryptSecret(incomingKey);
+      const keyHint = maskApiKey(incomingKey);
+      updated = await updateConnectionDoc(
+        uid,
+        existing.id,
+        {
+          label: nextLabel,
+          baseUrl: nextBaseUrl,
+          defaultModel: nextDefaultModel,
+          encryptedKey: encrypted.encryptedKey,
+          iv: encrypted.iv,
+          authTag: encrypted.authTag,
+          keyHint,
+          lastTestedAt: null,
+          lastTestStatus: "untested",
+          lastTestError: null
+        },
+        idToken
+      );
+    } else if (isCustom && parsed.data.clearApiKey) {
+      invalidateModelCache(`conn:${existing.id}`);
+      updated = await updateConnectionDoc(
+        uid,
+        existing.id,
+        {
+          label: nextLabel,
+          baseUrl: nextBaseUrl,
+          defaultModel: nextDefaultModel,
+          encryptedKey: "",
+          iv: "",
+          authTag: "",
+          keyHint: "No key",
+          lastTestedAt: null,
+          lastTestStatus: "untested",
+          lastTestError: null
+        },
+        idToken
+      );
+    } else if (baseUrlChanged || defaultModelChanged) {
+      invalidateModelCache(`conn:${existing.id}`);
+      updated = await updateConnectionDoc(
+        uid,
+        existing.id,
+        {
+          label: nextLabel,
+          baseUrl: nextBaseUrl,
+          defaultModel: nextDefaultModel,
+          lastTestedAt: null,
+          lastTestStatus: "untested",
+          lastTestError: null
+        },
+        idToken
+      );
+    } else {
+      updated = await updateConnectionDoc(uid, existing.id, { label: nextLabel }, idToken);
+    }
+    res.json({ connection: toConnectionDTO(updated) });
+  } catch (err) {
+    handleRouteError(res, err, "Failed to update AI provider connection.");
   }
-  const parsed = updateConnectionSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid update data." });
-    return;
-  }
-  const isCustom = existing.provider === "custom";
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const nextLabel = parsed.data.label ?? existing.label;
-  let nextBaseUrl = existing.base_url ?? null;
-  let baseUrlChanged = false;
-  if (isCustom && parsed.data.baseUrl !== void 0) {
-    const rawBaseUrl = (parsed.data.baseUrl ?? "").trim();
-    if (!rawBaseUrl) {
-      res.status(400).json({ error: "API Base URL is required for a Custom Provider." });
+});
+app.get("/api/connections/:id/models", requireAuth, async (req, res) => {
+  try {
+    const existing = await findConnectionByIdForUser(req.user.id, String(req.params.id), req.idToken);
+    if (!existing) {
+      res.status(404).json({ error: "Connection not found." });
+      return;
+    }
+    let apiKey;
+    try {
+      apiKey = resolveConnectionApiKey(existing);
+    } catch {
+      res.status(422).json({
+        error: "Saved key cannot be decrypted after server restart because ENCRYPTION_KEY is not configured. Re-enter the API key to update it."
+      });
       return;
     }
     try {
-      nextBaseUrl = await assertSafeCustomBaseUrl(rawBaseUrl);
+      const forceRefresh = req.query.refresh === "1";
+      const result = await discoverProviderModels(existing.provider, apiKey, {
+        cacheKey: `conn:${existing.id}`,
+        forceRefresh,
+        baseUrl: existing.baseUrl ?? null,
+        defaultModel: existing.defaultModel ?? null,
+        customLabel: existing.label
+      });
+      res.json(result);
     } catch (err) {
-      if (err instanceof UnsafeUrlError) {
-        res.status(400).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: "Unable to validate the Custom Provider Base URL." });
-      return;
+      res.status(502).json({
+        error: err instanceof Error ? err.message : "Unable to discover models from provider."
+      });
     }
-    baseUrlChanged = nextBaseUrl !== (existing.base_url ?? null);
-  }
-  const nextDefaultModel = isCustom ? parsed.data.defaultModel !== void 0 ? (parsed.data.defaultModel ?? "").trim() || null : existing.default_model ?? null : null;
-  const defaultModelChanged = nextDefaultModel !== (existing.default_model ?? null);
-  const incomingKey = (parsed.data.apiKey ?? "").trim();
-  if (incomingKey) {
-    if (!isCustom && incomingKey.length < 10) {
-      res.status(400).json({ error: "Enter a valid API key." });
-      return;
-    }
-    invalidateModelCache(`conn:${existing.id}`);
-    const encrypted = encryptSecret(incomingKey);
-    const keyHint = maskApiKey(incomingKey);
-    db.prepare(
-      `UPDATE ai_connections
-       SET label = ?, base_url = ?, default_model = ?, encrypted_key = ?, iv = ?, auth_tag = ?, key_hint = ?,
-           last_tested_at = NULL, last_test_status = 'untested', last_test_error = NULL, updated_at = ?
-       WHERE id = ? AND user_id = ?`
-    ).run(
-      nextLabel,
-      nextBaseUrl,
-      nextDefaultModel,
-      encrypted.encryptedKey,
-      encrypted.iv,
-      encrypted.authTag,
-      keyHint,
-      now,
-      existing.id,
-      req.user.id
-    );
-  } else if (isCustom && parsed.data.clearApiKey) {
-    invalidateModelCache(`conn:${existing.id}`);
-    db.prepare(
-      `UPDATE ai_connections
-       SET label = ?, base_url = ?, default_model = ?, encrypted_key = '', iv = '', auth_tag = '', key_hint = 'No key',
-           last_tested_at = NULL, last_test_status = 'untested', last_test_error = NULL, updated_at = ?
-       WHERE id = ? AND user_id = ?`
-    ).run(nextLabel, nextBaseUrl, nextDefaultModel, now, existing.id, req.user.id);
-  } else {
-    if (baseUrlChanged || defaultModelChanged) {
-      invalidateModelCache(`conn:${existing.id}`);
-      db.prepare(
-        `UPDATE ai_connections
-         SET label = ?, base_url = ?, default_model = ?,
-             last_tested_at = NULL, last_test_status = 'untested', last_test_error = NULL, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(nextLabel, nextBaseUrl, nextDefaultModel, now, existing.id, req.user.id);
-    } else {
-      db.prepare(
-        `UPDATE ai_connections SET label = ?, updated_at = ? WHERE id = ? AND user_id = ?`
-      ).run(nextLabel, now, existing.id, req.user.id);
-    }
-  }
-  const updated = findConnectionByIdForUser(db, existing.id, req.user.id);
-  res.json({ connection: toConnectionDTO(updated) });
-});
-app.get("/api/connections/:id/models", requireAuth, async (req, res) => {
-  const existing = findConnectionByIdForUser(db, String(req.params.id), req.user.id);
-  if (!existing) {
-    res.status(404).json({ error: "Connection not found." });
-    return;
-  }
-  let apiKey;
-  try {
-    apiKey = resolveConnectionApiKey(existing);
-  } catch {
-    res.status(422).json({
-      error: "Saved key cannot be decrypted after server restart because ENCRYPTION_KEY is not configured. Re-enter the API key to update it."
-    });
-    return;
-  }
-  try {
-    const forceRefresh = req.query.refresh === "1";
-    const result = await discoverProviderModels(existing.provider, apiKey, {
-      cacheKey: `conn:${existing.id}`,
-      forceRefresh,
-      baseUrl: existing.base_url ?? null,
-      defaultModel: existing.default_model ?? null,
-      customLabel: existing.label
-    });
-    res.json(result);
   } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : "Unable to discover models from provider."
-    });
+    handleRouteError(res, err, "Unable to load provider models.");
   }
 });
 app.post("/api/connections/:id/test", requireAuth, async (req, res) => {
-  const existing = findConnectionByIdForUser(db, String(req.params.id), req.user.id);
-  if (!existing) {
-    res.status(404).json({ error: "Connection not found." });
-    return;
-  }
-  let apiKey;
   try {
-    apiKey = resolveConnectionApiKey(existing);
-  } catch {
-    const msg = "Saved key cannot be decrypted after server restart because ENCRYPTION_KEY is not configured. Re-enter the API key to update it.";
-    db.prepare(
-      `UPDATE ai_connections SET last_tested_at = ?, last_test_status = 'error', last_test_error = ?, updated_at = ? WHERE id = ? AND user_id = ?`
-    ).run((/* @__PURE__ */ new Date()).toISOString(), msg, (/* @__PURE__ */ new Date()).toISOString(), existing.id, req.user.id);
-    const updated2 = findConnectionByIdForUser(db, existing.id, req.user.id);
-    res.status(422).json({ ok: false, error: msg, connection: toConnectionDTO(updated2) });
-    return;
-  }
-  const result = await testProviderConnection(existing.provider, apiKey, {
-    baseUrl: existing.base_url ?? null,
-    defaultModel: existing.default_model ?? null,
-    customLabel: existing.label
-  });
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  db.prepare(
-    `UPDATE ai_connections
-     SET last_tested_at = ?, last_test_status = ?, last_test_error = ?, updated_at = ?
-     WHERE id = ? AND user_id = ?`
-  ).run(now, result.ok ? "ok" : "error", result.ok ? null : result.error ?? "Connection failed.", now, existing.id, req.user.id);
-  const updated = findConnectionByIdForUser(db, existing.id, req.user.id);
-  res.json({
-    ok: result.ok,
-    modelTested: result.modelTested,
-    latencyMs: result.latencyMs,
-    error: result.error,
-    connection: toConnectionDTO(updated)
-  });
-});
-app.delete("/api/connections/:id", requireAuth, (req, res) => {
-  const existing = findConnectionByIdForUser(db, String(req.params.id), req.user.id);
-  if (!existing) {
-    res.status(404).json({ error: "Connection not found." });
-    return;
-  }
-  const running = db.prepare(
-    `SELECT id FROM matches WHERE user_id = ? AND status = 'running' AND (white_connection_id = ? OR black_connection_id = ?)`
-  ).all(req.user.id, existing.id, existing.id);
-  for (const m of running) {
-    try {
-      pauseMatch(m.id);
-    } catch {
+    const uid = req.user.id;
+    const idToken = req.idToken;
+    const existing = await findConnectionByIdForUser(uid, String(req.params.id), idToken);
+    if (!existing) {
+      res.status(404).json({ error: "Connection not found." });
+      return;
     }
+    let apiKey;
+    try {
+      apiKey = resolveConnectionApiKey(existing);
+    } catch {
+      const msg = "Saved key cannot be decrypted after server restart because ENCRYPTION_KEY is not configured. Re-enter the API key to update it.";
+      const updated2 = await updateConnectionDoc(
+        uid,
+        existing.id,
+        {
+          lastTestedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          lastTestStatus: "error",
+          lastTestError: msg
+        },
+        idToken
+      );
+      res.status(422).json({ ok: false, error: msg, connection: toConnectionDTO(updated2) });
+      return;
+    }
+    const result = await testProviderConnection(existing.provider, apiKey, {
+      baseUrl: existing.baseUrl ?? null,
+      defaultModel: existing.defaultModel ?? null,
+      customLabel: existing.label
+    });
+    const updated = await updateConnectionDoc(
+      uid,
+      existing.id,
+      {
+        lastTestedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        lastTestStatus: result.ok ? "ok" : "error",
+        lastTestError: result.ok ? null : result.error ?? "Connection failed."
+      },
+      idToken
+    );
+    res.json({
+      ok: result.ok,
+      modelTested: result.modelTested,
+      latencyMs: result.latencyMs,
+      error: result.error,
+      connection: toConnectionDTO(updated)
+    });
+  } catch (err) {
+    handleRouteError(res, err, "Failed to test provider connection.");
   }
-  invalidateModelCache(`conn:${existing.id}`);
-  db.prepare(`DELETE FROM ai_connections WHERE id = ? AND user_id = ?`).run(
-    existing.id,
-    req.user.id
-  );
-  res.json({ ok: true });
 });
-app.get("/api/public/matches", (req, res) => {
-  const statusFilter = typeof req.query.status === "string" ? req.query.status : void 0;
-  const limitParam = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
-  const rows = listPublicMatches(db, statusFilter, limitParam);
-  res.json({
-    matches: rows.map((r) => enrichMatchDTO(toMatchDTO(r)))
-  });
+app.delete("/api/connections/:id", requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.id;
+    const idToken = req.idToken;
+    const existing = await findConnectionByIdForUser(uid, String(req.params.id), idToken);
+    if (!existing) {
+      res.status(404).json({ error: "Connection not found." });
+      return;
+    }
+    const userMatches = await listUserMatches(uid, idToken, 100);
+    for (const m of userMatches) {
+      if (m.status === "running" && (m.whiteConnectionId === existing.id || m.blackConnectionId === existing.id)) {
+        try {
+          await pauseMatch(m.id, idToken);
+        } catch {
+        }
+      }
+    }
+    await clearDeletedConnectionReferences(uid, existing.id, idToken);
+    invalidateModelCache(`conn:${existing.id}`);
+    await deleteConnectionDoc(uid, existing.id, idToken);
+    res.json({ ok: true });
+  } catch (err) {
+    handleRouteError(res, err, "Failed to delete provider connection.");
+  }
 });
-app.get("/api/matches", requireAuth, (req, res) => {
-  const rows = listUserMatches(db, req.user.id, 100);
-  res.json({
-    matches: rows.map((r) => enrichMatchDTO(toMatchDTO(r, req.user.id)))
-  });
+app.get("/api/public/matches", async (req, res) => {
+  try {
+    const statusFilter = typeof req.query.status === "string" ? req.query.status : void 0;
+    const limitParam = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+    const docs = await listPublicMatches(statusFilter, limitParam);
+    res.json({
+      matches: docs.map((d) => enrichMatchDTO(toMatchDTO(d)))
+    });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to load public matches.");
+  }
 });
-app.post("/api/matches", requireAuth, (req, res) => {
+app.get("/api/matches", requireAuth, async (req, res) => {
+  try {
+    updateOwnerTokenForRunners(req.user.id, req.idToken);
+    const docs = await listUserMatches(req.user.id, req.idToken, 100);
+    res.json({
+      matches: docs.map((d) => enrichMatchDTO(toMatchDTO(d, req.user.id)))
+    });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to load your matches.");
+  }
+});
+app.post("/api/matches", requireAuth, async (req, res) => {
   const parsed = createMatchSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid match settings." });
     return;
   }
   const input = parsed.data;
-  const whiteConn = findConnectionByIdForUser(db, input.whiteConnectionId, req.user.id);
-  const blackConn = findConnectionByIdForUser(db, input.blackConnectionId, req.user.id);
-  if (!whiteConn || !blackConn) {
-    res.status(403).json({
-      error: "Both White and Black AI connections must belong to your signed-in account."
-    });
-    return;
-  }
-  let whiteFbConn = null;
-  if (input.whiteFallbackConnectionId || input.whiteFallbackModel) {
-    if (!input.whiteFallbackConnectionId || !input.whiteFallbackModel) {
-      res.status(400).json({ error: "Select both a connection and model for White fallback." });
-      return;
-    }
-    whiteFbConn = findConnectionByIdForUser(db, input.whiteFallbackConnectionId, req.user.id);
-    if (!whiteFbConn) {
-      res.status(403).json({ error: "White fallback AI connection must belong to your account." });
-      return;
-    }
-  }
-  let blackFbConn = null;
-  if (input.blackFallbackConnectionId || input.blackFallbackModel) {
-    if (!input.blackFallbackConnectionId || !input.blackFallbackModel) {
-      res.status(400).json({ error: "Select both a connection and model for Black fallback." });
-      return;
-    }
-    blackFbConn = findConnectionByIdForUser(db, input.blackFallbackConnectionId, req.user.id);
-    if (!blackFbConn) {
-      res.status(403).json({ error: "Black fallback AI connection must belong to your account." });
-      return;
-    }
-  }
+  const uid = req.user.id;
+  const idToken = req.idToken;
   try {
-    resolveConnectionApiKey(whiteConn);
-    resolveConnectionApiKey(blackConn);
-    if (whiteFbConn) {
-      resolveConnectionApiKey(whiteFbConn);
-    }
-    if (blackFbConn) {
-      resolveConnectionApiKey(blackFbConn);
-    }
-  } catch {
-    res.status(422).json({
-      error: "One or more saved API keys could not be decrypted. Please re-enter them in Providers before starting a match."
-    });
-    return;
-  }
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const id = generateId();
-  const title = input.title?.trim() || `${input.whiteModel} vs ${input.blackModel}`;
-  db.prepare(
-    `INSERT INTO matches (
-      id, user_id, title, is_public, status,
-      white_connection_id, white_provider, white_model, white_label,
-      white_fallback_connection_id, white_fallback_provider, white_fallback_model, white_fallback_label,
-      black_connection_id, black_provider, black_model, black_label,
-      black_fallback_connection_id, black_fallback_provider, black_fallback_model, black_fallback_label,
-      move_delay_ms, max_plies, current_fen, pgn, turn, move_count,
-      result, result_reason, error_message, error_meta_json, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'w', 0, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`
-  ).run(
-    id,
-    req.user.id,
-    title,
-    input.isPublic ? 1 : 0,
-    whiteConn.id,
-    whiteConn.provider,
-    input.whiteModel,
-    whiteConn.label,
-    whiteFbConn?.id ?? null,
-    whiteFbConn?.provider ?? null,
-    whiteFbConn ? input.whiteFallbackModel : null,
-    whiteFbConn?.label ?? null,
-    blackConn.id,
-    blackConn.provider,
-    input.blackModel,
-    blackConn.label,
-    blackFbConn?.id ?? null,
-    blackFbConn?.provider ?? null,
-    blackFbConn ? input.blackFallbackModel : null,
-    blackFbConn?.label ?? null,
-    input.moveDelayMs,
-    input.maxPlies,
-    INITIAL_FEN,
-    now,
-    now
-  );
-  let matchDto = enrichMatchDTO(toMatchDTO(findMatchById(db, id), req.user.id));
-  if (input.autoStart) {
-    matchDto = { ...startOrResumeMatch(id), isOwner: true };
-  }
-  res.status(201).json({ match: matchDto, moves: [] });
-});
-app.get("/api/matches/:id", attachOptionalAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
-  }
-  const isOwner = Boolean(req.user && req.user.id === row.user_id);
-  if (!row.is_public && !isOwner) {
-    res.status(403).json({ error: "This match is private." });
-    return;
-  }
-  if (row.status !== "completed" && row.status !== "aborted") {
-    reconcileMatchIfGameOver(row.id);
-  }
-  const latestRow = findMatchById(db, row.id);
-  const moves = listMatchMoves(db, latestRow.id).map(toMoveDTO);
-  res.json({
-    match: enrichMatchDTO(toMatchDTO(latestRow, req.user?.id)),
-    moves,
-    thinking: getThinkingState(latestRow.id)
-  });
-});
-app.post("/api/matches/:id/start", requireAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
-  }
-  if (row.user_id !== req.user.id) {
-    res.status(403).json({ error: "Only the match owner can start or resume this match." });
-    return;
-  }
-  try {
-    const match = { ...startOrResumeMatch(row.id), isOwner: true };
-    res.json({ match });
-  } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : "Unable to start match." });
-  }
-});
-app.post("/api/matches/:id/pause", requireAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
-  }
-  if (row.user_id !== req.user.id) {
-    res.status(403).json({ error: "Only the match owner can pause this match." });
-    return;
-  }
-  const match = { ...pauseMatch(row.id), isOwner: true };
-  res.json({ match });
-});
-app.post("/api/matches/:id/abort", requireAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
-  }
-  if (row.user_id !== req.user.id) {
-    res.status(403).json({ error: "Only the match owner can end this match." });
-    return;
-  }
-  const match = { ...abortMatch(row.id), isOwner: true };
-  res.json({ match });
-});
-app.patch("/api/matches/:id/players", requireAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
-  }
-  if (row.user_id !== req.user.id) {
-    res.status(403).json({ error: "Only the match owner can switch AI providers or models." });
-    return;
-  }
-  if (row.status === "completed" || row.status === "aborted") {
-    res.status(400).json({ error: `Cannot switch models on a ${row.status} match.` });
-    return;
-  }
-  const parsed = updateMatchPlayersSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid player update." });
-    return;
-  }
-  const input = parsed.data;
-  if (row.status === "running") {
-    pauseMatch(row.id);
-  }
-  let nextWhiteConnId = row.white_connection_id;
-  let nextWhiteProvider = row.white_provider;
-  let nextWhiteLabel = row.white_label;
-  let nextWhiteModel = input.whiteModel ?? row.white_model;
-  if (input.whiteConnectionId) {
-    const conn = findConnectionByIdForUser(db, input.whiteConnectionId, req.user.id);
-    if (!conn) {
-      res.status(403).json({ error: "White AI connection must belong to your account." });
+    const [whiteConn, blackConn] = await Promise.all([
+      findConnectionByIdForUser(uid, input.whiteConnectionId, idToken),
+      findConnectionByIdForUser(uid, input.blackConnectionId, idToken)
+    ]);
+    if (!whiteConn || !blackConn) {
+      res.status(403).json({
+        error: "Both White and Black AI connections must belong to your signed-in account."
+      });
       return;
     }
-    try {
-      resolveConnectionApiKey(conn);
-    } catch {
-      res.status(422).json({ error: "Selected White API key could not be decrypted. Re-save it in Providers." });
-      return;
-    }
-    nextWhiteConnId = conn.id;
-    nextWhiteProvider = conn.provider;
-    nextWhiteLabel = conn.label;
-  }
-  let nextBlackConnId = row.black_connection_id;
-  let nextBlackProvider = row.black_provider;
-  let nextBlackLabel = row.black_label;
-  let nextBlackModel = input.blackModel ?? row.black_model;
-  if (input.blackConnectionId) {
-    const conn = findConnectionByIdForUser(db, input.blackConnectionId, req.user.id);
-    if (!conn) {
-      res.status(403).json({ error: "Black AI connection must belong to your account." });
-      return;
-    }
-    try {
-      resolveConnectionApiKey(conn);
-    } catch {
-      res.status(422).json({ error: "Selected Black API key could not be decrypted. Re-save it in Providers." });
-      return;
-    }
-    nextBlackConnId = conn.id;
-    nextBlackProvider = conn.provider;
-    nextBlackLabel = conn.label;
-  }
-  let nextWhiteFbConnId = row.white_fallback_connection_id ?? null;
-  let nextWhiteFbProvider = row.white_fallback_provider ?? null;
-  let nextWhiteFbModel = row.white_fallback_model ?? null;
-  let nextWhiteFbLabel = row.white_fallback_label ?? null;
-  if ("whiteFallbackConnectionId" in input || "whiteFallbackModel" in input) {
-    if (input.whiteFallbackConnectionId === null || input.whiteFallbackModel === null) {
-      nextWhiteFbConnId = null;
-      nextWhiteFbProvider = null;
-      nextWhiteFbModel = null;
-      nextWhiteFbLabel = null;
-    } else {
-      const fbConnId = input.whiteFallbackConnectionId ?? nextWhiteFbConnId;
-      const fbModel = input.whiteFallbackModel ?? nextWhiteFbModel;
-      if (!fbConnId || !fbModel) {
-        res.status(400).json({ error: "Select both a connection and model for White fallback, or clear both." });
+    let whiteFbConn = null;
+    if (input.whiteFallbackConnectionId || input.whiteFallbackModel) {
+      if (!input.whiteFallbackConnectionId || !input.whiteFallbackModel) {
+        res.status(400).json({ error: "Select both a connection and model for White fallback." });
         return;
       }
-      const conn = findConnectionByIdForUser(db, fbConnId, req.user.id);
-      if (!conn) {
+      whiteFbConn = await findConnectionByIdForUser(uid, input.whiteFallbackConnectionId, idToken);
+      if (!whiteFbConn) {
         res.status(403).json({ error: "White fallback AI connection must belong to your account." });
         return;
       }
-      try {
-        resolveConnectionApiKey(conn);
-      } catch {
-        res.status(422).json({ error: "Selected White fallback API key could not be decrypted. Re-save it in Providers." });
-        return;
-      }
-      nextWhiteFbConnId = conn.id;
-      nextWhiteFbProvider = conn.provider;
-      nextWhiteFbModel = fbModel;
-      nextWhiteFbLabel = conn.label;
     }
-  }
-  let nextBlackFbConnId = row.black_fallback_connection_id ?? null;
-  let nextBlackFbProvider = row.black_fallback_provider ?? null;
-  let nextBlackFbModel = row.black_fallback_model ?? null;
-  let nextBlackFbLabel = row.black_fallback_label ?? null;
-  if ("blackFallbackConnectionId" in input || "blackFallbackModel" in input) {
-    if (input.blackFallbackConnectionId === null || input.blackFallbackModel === null) {
-      nextBlackFbConnId = null;
-      nextBlackFbProvider = null;
-      nextBlackFbModel = null;
-      nextBlackFbLabel = null;
-    } else {
-      const fbConnId = input.blackFallbackConnectionId ?? nextBlackFbConnId;
-      const fbModel = input.blackFallbackModel ?? nextBlackFbModel;
-      if (!fbConnId || !fbModel) {
-        res.status(400).json({ error: "Select both a connection and model for Black fallback, or clear both." });
+    let blackFbConn = null;
+    if (input.blackFallbackConnectionId || input.blackFallbackModel) {
+      if (!input.blackFallbackConnectionId || !input.blackFallbackModel) {
+        res.status(400).json({ error: "Select both a connection and model for Black fallback." });
         return;
       }
-      const conn = findConnectionByIdForUser(db, fbConnId, req.user.id);
-      if (!conn) {
+      blackFbConn = await findConnectionByIdForUser(uid, input.blackFallbackConnectionId, idToken);
+      if (!blackFbConn) {
         res.status(403).json({ error: "Black fallback AI connection must belong to your account." });
         return;
       }
+    }
+    try {
+      resolveConnectionApiKey(whiteConn);
+      resolveConnectionApiKey(blackConn);
+      if (whiteFbConn) resolveConnectionApiKey(whiteFbConn);
+      if (blackFbConn) resolveConnectionApiKey(blackFbConn);
+    } catch {
+      res.status(422).json({
+        error: "One or more saved API keys could not be decrypted. Please re-enter them in Providers before starting a match."
+      });
+      return;
+    }
+    const id = generateId();
+    const title = (input.title?.trim() || `${input.whiteModel} vs ${input.blackModel}`).slice(0, 100);
+    const created = await createMatchDoc(
+      {
+        id,
+        userId: uid,
+        ownerName: (req.user.displayName || "Arena Host").slice(0, 60),
+        title,
+        isPublic: input.isPublic,
+        status: "waiting",
+        whiteConnectionId: whiteConn.id,
+        whiteProvider: whiteConn.provider,
+        whiteModel: input.whiteModel,
+        whiteLabel: whiteConn.label,
+        whiteFallbackConnectionId: whiteFbConn?.id ?? null,
+        whiteFallbackProvider: whiteFbConn?.provider ?? null,
+        whiteFallbackModel: whiteFbConn ? input.whiteFallbackModel : null,
+        whiteFallbackLabel: whiteFbConn?.label ?? null,
+        blackConnectionId: blackConn.id,
+        blackProvider: blackConn.provider,
+        blackModel: input.blackModel,
+        blackLabel: blackConn.label,
+        blackFallbackConnectionId: blackFbConn?.id ?? null,
+        blackFallbackProvider: blackFbConn?.provider ?? null,
+        blackFallbackModel: blackFbConn ? input.blackFallbackModel : null,
+        blackFallbackLabel: blackFbConn?.label ?? null,
+        moveDelayMs: input.moveDelayMs,
+        maxPlies: input.maxPlies,
+        currentFen: INITIAL_FEN,
+        pgn: "",
+        turn: "w",
+        moveCount: 0,
+        result: null,
+        resultReason: null,
+        errorMessage: null,
+        errorMeta: null,
+        startedAt: null,
+        completedAt: null
+      },
+      idToken
+    );
+    let matchDto = enrichMatchDTO(toMatchDTO(created.doc, uid));
+    if (input.autoStart) {
+      matchDto = { ...await startOrResumeMatch(id, idToken, input.refreshToken), isOwner: true };
+    }
+    res.status(201).json({ match: matchDto, moves: [] });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to create match.");
+  }
+});
+app.get("/api/matches/:id", attachOptionalAuth, async (req, res) => {
+  try {
+    const matchId = String(req.params.id);
+    const found = await findMatchById(matchId, req.idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
+      return;
+    }
+    const isOwner = Boolean(req.user && req.user.id === found.doc.userId);
+    if (!found.doc.isPublic && !isOwner) {
+      res.status(403).json({ error: "This match is private." });
+      return;
+    }
+    if (isOwner && req.idToken) {
+      updateOwnerTokenForRunners(req.user.id, req.idToken);
+      if (found.doc.status !== "completed" && found.doc.status !== "aborted") {
+        await reconcileMatchIfGameOver(found.doc.id, req.idToken);
+      }
+    }
+    const latest = await findMatchById(matchId, req.idToken) ?? found;
+    const moves = (await listMatchMoves(latest.doc.id, req.idToken)).map(toMoveDTO);
+    res.json({
+      match: enrichMatchDTO(toMatchDTO(latest.doc, req.user?.id)),
+      moves,
+      thinking: getThinkingState(latest.doc.id)
+    });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to load match.");
+  }
+});
+app.post("/api/matches/:id/start", requireAuth, async (req, res) => {
+  try {
+    const parsedBody = startMatchSchema.safeParse(req.body ?? {});
+    const refreshToken = parsedBody.success ? parsedBody.data.refreshToken : void 0;
+    const found = await findMatchById(String(req.params.id), req.idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
+      return;
+    }
+    if (found.doc.userId !== req.user.id) {
+      res.status(403).json({ error: "Only the match owner can start or resume this match." });
+      return;
+    }
+    updateOwnerTokenForRunners(req.user.id, req.idToken, refreshToken);
+    const match = {
+      ...await startOrResumeMatch(found.doc.id, req.idToken, refreshToken),
+      isOwner: true
+    };
+    res.json({ match });
+  } catch (err) {
+    if (err instanceof FirestoreRepoError) {
+      handleRouteError(res, err, "Unable to start match.");
+      return;
+    }
+    res.status(400).json({ error: err instanceof Error ? err.message : "Unable to start match." });
+  }
+});
+app.post("/api/matches/:id/pause", requireAuth, async (req, res) => {
+  try {
+    const found = await findMatchById(String(req.params.id), req.idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
+      return;
+    }
+    if (found.doc.userId !== req.user.id) {
+      res.status(403).json({ error: "Only the match owner can pause this match." });
+      return;
+    }
+    const match = { ...await pauseMatch(found.doc.id, req.idToken), isOwner: true };
+    res.json({ match });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to pause match.");
+  }
+});
+app.post("/api/matches/:id/abort", requireAuth, async (req, res) => {
+  try {
+    const found = await findMatchById(String(req.params.id), req.idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
+      return;
+    }
+    if (found.doc.userId !== req.user.id) {
+      res.status(403).json({ error: "Only the match owner can end this match." });
+      return;
+    }
+    const match = { ...await abortMatch(found.doc.id, req.idToken), isOwner: true };
+    res.json({ match });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to end match.");
+  }
+});
+app.patch("/api/matches/:id/players", requireAuth, async (req, res) => {
+  try {
+    const uid = req.user.id;
+    const idToken = req.idToken;
+    const found = await findMatchById(String(req.params.id), idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
+      return;
+    }
+    const doc = found.doc;
+    if (doc.userId !== uid) {
+      res.status(403).json({ error: "Only the match owner can switch AI providers or models." });
+      return;
+    }
+    if (doc.status === "completed" || doc.status === "aborted") {
+      res.status(400).json({ error: `Cannot switch models on a ${doc.status} match.` });
+      return;
+    }
+    const parsed = updateMatchPlayersSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid player update." });
+      return;
+    }
+    const input = parsed.data;
+    if (doc.status === "running") {
+      await pauseMatch(doc.id, idToken);
+    }
+    let nextWhiteConnId = doc.whiteConnectionId;
+    let nextWhiteProvider = doc.whiteProvider;
+    let nextWhiteLabel = doc.whiteLabel;
+    const nextWhiteModel = input.whiteModel ?? doc.whiteModel;
+    if (input.whiteConnectionId) {
+      const conn = await findConnectionByIdForUser(uid, input.whiteConnectionId, idToken);
+      if (!conn) {
+        res.status(403).json({ error: "White AI connection must belong to your account." });
+        return;
+      }
       try {
         resolveConnectionApiKey(conn);
       } catch {
-        res.status(422).json({ error: "Selected Black fallback API key could not be decrypted. Re-save it in Providers." });
+        res.status(422).json({ error: "Selected White API key could not be decrypted. Re-save it in Providers." });
         return;
       }
-      nextBlackFbConnId = conn.id;
-      nextBlackFbProvider = conn.provider;
-      nextBlackFbModel = fbModel;
-      nextBlackFbLabel = conn.label;
+      nextWhiteConnId = conn.id;
+      nextWhiteProvider = conn.provider;
+      nextWhiteLabel = conn.label;
     }
+    let nextBlackConnId = doc.blackConnectionId;
+    let nextBlackProvider = doc.blackProvider;
+    let nextBlackLabel = doc.blackLabel;
+    const nextBlackModel = input.blackModel ?? doc.blackModel;
+    if (input.blackConnectionId) {
+      const conn = await findConnectionByIdForUser(uid, input.blackConnectionId, idToken);
+      if (!conn) {
+        res.status(403).json({ error: "Black AI connection must belong to your account." });
+        return;
+      }
+      try {
+        resolveConnectionApiKey(conn);
+      } catch {
+        res.status(422).json({ error: "Selected Black API key could not be decrypted. Re-save it in Providers." });
+        return;
+      }
+      nextBlackConnId = conn.id;
+      nextBlackProvider = conn.provider;
+      nextBlackLabel = conn.label;
+    }
+    let nextWhiteFbConnId = doc.whiteFallbackConnectionId ?? null;
+    let nextWhiteFbProvider = doc.whiteFallbackProvider ?? null;
+    let nextWhiteFbModel = doc.whiteFallbackModel ?? null;
+    let nextWhiteFbLabel = doc.whiteFallbackLabel ?? null;
+    if ("whiteFallbackConnectionId" in input || "whiteFallbackModel" in input) {
+      if (input.whiteFallbackConnectionId === null || input.whiteFallbackModel === null) {
+        nextWhiteFbConnId = null;
+        nextWhiteFbProvider = null;
+        nextWhiteFbModel = null;
+        nextWhiteFbLabel = null;
+      } else {
+        const fbConnId = input.whiteFallbackConnectionId ?? nextWhiteFbConnId;
+        const fbModel = input.whiteFallbackModel ?? nextWhiteFbModel;
+        if (!fbConnId || !fbModel) {
+          res.status(400).json({ error: "Select both a connection and model for White fallback, or clear both." });
+          return;
+        }
+        const conn = await findConnectionByIdForUser(uid, fbConnId, idToken);
+        if (!conn) {
+          res.status(403).json({ error: "White fallback AI connection must belong to your account." });
+          return;
+        }
+        try {
+          resolveConnectionApiKey(conn);
+        } catch {
+          res.status(422).json({ error: "Selected White fallback API key could not be decrypted. Re-save it in Providers." });
+          return;
+        }
+        nextWhiteFbConnId = conn.id;
+        nextWhiteFbProvider = conn.provider;
+        nextWhiteFbModel = fbModel;
+        nextWhiteFbLabel = conn.label;
+      }
+    }
+    let nextBlackFbConnId = doc.blackFallbackConnectionId ?? null;
+    let nextBlackFbProvider = doc.blackFallbackProvider ?? null;
+    let nextBlackFbModel = doc.blackFallbackModel ?? null;
+    let nextBlackFbLabel = doc.blackFallbackLabel ?? null;
+    if ("blackFallbackConnectionId" in input || "blackFallbackModel" in input) {
+      if (input.blackFallbackConnectionId === null || input.blackFallbackModel === null) {
+        nextBlackFbConnId = null;
+        nextBlackFbProvider = null;
+        nextBlackFbModel = null;
+        nextBlackFbLabel = null;
+      } else {
+        const fbConnId = input.blackFallbackConnectionId ?? nextBlackFbConnId;
+        const fbModel = input.blackFallbackModel ?? nextBlackFbModel;
+        if (!fbConnId || !fbModel) {
+          res.status(400).json({ error: "Select both a connection and model for Black fallback, or clear both." });
+          return;
+        }
+        const conn = await findConnectionByIdForUser(uid, fbConnId, idToken);
+        if (!conn) {
+          res.status(403).json({ error: "Black fallback AI connection must belong to your account." });
+          return;
+        }
+        try {
+          resolveConnectionApiKey(conn);
+        } catch {
+          res.status(422).json({ error: "Selected Black fallback API key could not be decrypted. Re-save it in Providers." });
+          return;
+        }
+        nextBlackFbConnId = conn.id;
+        nextBlackFbProvider = conn.provider;
+        nextBlackFbModel = fbModel;
+        nextBlackFbLabel = conn.label;
+      }
+    }
+    const nextStatus = doc.status === "error" ? "paused" : doc.status;
+    const updated = await updateMatchFields(
+      doc.id,
+      {
+        status: nextStatus,
+        whiteConnectionId: nextWhiteConnId,
+        whiteProvider: nextWhiteProvider,
+        whiteModel: nextWhiteModel,
+        whiteLabel: nextWhiteLabel,
+        whiteFallbackConnectionId: nextWhiteFbConnId,
+        whiteFallbackProvider: nextWhiteFbProvider,
+        whiteFallbackModel: nextWhiteFbModel,
+        whiteFallbackLabel: nextWhiteFbLabel,
+        blackConnectionId: nextBlackConnId,
+        blackProvider: nextBlackProvider,
+        blackModel: nextBlackModel,
+        blackLabel: nextBlackLabel,
+        blackFallbackConnectionId: nextBlackFbConnId,
+        blackFallbackProvider: nextBlackFbProvider,
+        blackFallbackModel: nextBlackFbModel,
+        blackFallbackLabel: nextBlackFbLabel,
+        errorMessage: null,
+        errorMeta: null
+      },
+      idToken
+    );
+    let updatedDto = enrichMatchDTO(toMatchDTO(updated.doc, uid));
+    broadcast(doc.id, { type: "match:status", match: enrichMatchDTO(toMatchDTO(updated.doc)) });
+    if (input.resume) {
+      try {
+        updatedDto = {
+          ...await startOrResumeMatch(doc.id, idToken, input.refreshToken),
+          isOwner: true
+        };
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Saved changes, but could not resume match." });
+        return;
+      }
+    }
+    res.json({ match: updatedDto });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to update match players.");
   }
-  const nextStatus = row.status === "error" ? "paused" : row.status;
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  db.prepare(
-    `UPDATE matches
-     SET status = ?,
-         white_connection_id = ?,
-         white_provider = ?,
-         white_model = ?,
-         white_label = ?,
-         white_fallback_connection_id = ?,
-         white_fallback_provider = ?,
-         white_fallback_model = ?,
-         white_fallback_label = ?,
-         black_connection_id = ?,
-         black_provider = ?,
-         black_model = ?,
-         black_label = ?,
-         black_fallback_connection_id = ?,
-         black_fallback_provider = ?,
-         black_fallback_model = ?,
-         black_fallback_label = ?,
-         error_message = NULL,
-         error_meta_json = NULL,
-         updated_at = ?
-     WHERE id = ?`
-  ).run(
-    nextStatus,
-    nextWhiteConnId,
-    nextWhiteProvider,
-    nextWhiteModel,
-    nextWhiteLabel,
-    nextWhiteFbConnId,
-    nextWhiteFbProvider,
-    nextWhiteFbModel,
-    nextWhiteFbLabel,
-    nextBlackConnId,
-    nextBlackProvider,
-    nextBlackModel,
-    nextBlackLabel,
-    nextBlackFbConnId,
-    nextBlackFbProvider,
-    nextBlackFbModel,
-    nextBlackFbLabel,
-    now,
-    row.id
-  );
-  let updatedDto = enrichMatchDTO(toMatchDTO(findMatchById(db, row.id), req.user.id));
-  broadcast(row.id, { type: "match:status", match: enrichMatchDTO(toMatchDTO(findMatchById(db, row.id))) });
-  if (input.resume) {
-    try {
-      updatedDto = { ...startOrResumeMatch(row.id), isOwner: true };
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : "Saved changes, but could not resume match." });
+});
+app.patch("/api/matches/:id/visibility", requireAuth, async (req, res) => {
+  try {
+    const found = await findMatchById(String(req.params.id), req.idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
       return;
     }
+    if (found.doc.userId !== req.user.id) {
+      res.status(403).json({ error: "Only the match owner can change visibility." });
+      return;
+    }
+    const parsed = updateMatchVisibilitySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid visibility setting." });
+      return;
+    }
+    const updated = await updateMatchFields(
+      found.doc.id,
+      { isPublic: parsed.data.isPublic },
+      req.idToken
+    );
+    res.json({ match: enrichMatchDTO(toMatchDTO(updated.doc, req.user.id)) });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to update match visibility.");
   }
-  res.json({ match: updatedDto });
 });
-app.patch("/api/matches/:id/visibility", requireAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
+app.delete("/api/matches/:id", requireAuth, async (req, res) => {
+  try {
+    const found = await findMatchById(String(req.params.id), req.idToken);
+    if (!found) {
+      res.status(404).json({ error: "Match not found." });
+      return;
+    }
+    if (found.doc.userId !== req.user.id) {
+      res.status(403).json({ error: "Only the match owner can delete this match." });
+      return;
+    }
+    if (found.doc.status === "running") {
+      await pauseMatch(found.doc.id, req.idToken);
+    }
+    await deleteMatchWithMoves(found.doc.id, req.idToken);
+    res.json({ ok: true });
+  } catch (err) {
+    handleRouteError(res, err, "Unable to delete match.");
   }
-  if (row.user_id !== req.user.id) {
-    res.status(403).json({ error: "Only the match owner can change visibility." });
-    return;
-  }
-  const parsed = updateMatchVisibilitySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "Invalid visibility setting." });
-    return;
-  }
-  db.prepare(`UPDATE matches SET is_public = ?, updated_at = ? WHERE id = ?`).run(
-    parsed.data.isPublic ? 1 : 0,
-    (/* @__PURE__ */ new Date()).toISOString(),
-    row.id
-  );
-  const updated = findMatchById(db, row.id);
-  res.json({ match: enrichMatchDTO(toMatchDTO(updated, req.user.id)) });
-});
-app.delete("/api/matches/:id", requireAuth, (req, res) => {
-  const row = findMatchById(db, String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: "Match not found." });
-    return;
-  }
-  if (row.user_id !== req.user.id) {
-    res.status(403).json({ error: "Only the match owner can delete this match." });
-    return;
-  }
-  if (row.status === "running") {
-    pauseMatch(row.id);
-  }
-  db.prepare(`DELETE FROM matches WHERE id = ?`).run(row.id);
-  res.json({ ok: true });
 });
 app.use("/api/*", (_req, res) => {
   res.status(404).json({ error: "API endpoint not found." });
@@ -3771,65 +4461,93 @@ app.use("/api/*", (_req, res) => {
 var server = http.createServer(app);
 var wss = new WebSocketServer({ noServer: true });
 server.on("upgrade", (request, socket, head) => {
-  const reqUrl = new URL2(request.url || "/", `http://${request.headers.host || "localhost"}`);
-  if (reqUrl.pathname !== "/ws") {
-    socket.destroy();
-    return;
-  }
-  const matchId = reqUrl.searchParams.get("matchId");
-  if (!matchId) {
-    socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-  const row = findMatchById(db, matchId);
-  if (!row) {
-    socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-  const viewer = resolveSessionFromHeaders(
-    request.headers.authorization,
-    request.headers.cookie
-  );
-  const isOwner = Boolean(viewer && viewer.id === row.user_id);
-  if (!row.is_public && !isOwner) {
-    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(request, socket, head, (ws) => {
-    joinMatchRoom(matchId, ws);
-    if (row.status !== "completed" && row.status !== "aborted") {
-      reconcileMatchIfGameOver(matchId);
-    }
-    const freshRow = findMatchById(db, matchId);
-    if (freshRow) {
-      const moves = listMatchMoves(db, matchId).map(toMoveDTO);
-      const initPayload = {
-        type: "match:state",
-        match: enrichMatchDTO(toMatchDTO(freshRow, viewer?.id)),
-        moves,
-        thinking: getThinkingState(matchId)
-      };
-      ws.send(JSON.stringify(initPayload));
-    }
-    ws.on("message", (data) => {
+  void (async () => {
+    try {
+      const reqUrl = new URL2(request.url || "/", `http://${request.headers.host || "localhost"}`);
+      if (reqUrl.pathname !== "/ws") {
+        socket.destroy();
+        return;
+      }
+      const matchId = reqUrl.searchParams.get("matchId");
+      if (!matchId) {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      const session = await resolveSessionFromHeaders(
+        request.headers.authorization,
+        request.headers.cookie
+      );
+      let found;
       try {
-        const msg = JSON.parse(String(data));
-        if (msg.type === "ping") {
-          ws.send(JSON.stringify({ type: "pong" }));
+        found = await findMatchById(matchId, session?.idToken);
+      } catch (err) {
+        if (err instanceof FirestoreRepoError && err.httpStatus === 403) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
         }
+        throw err;
+      }
+      if (!found) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      const isOwner = Boolean(session && session.user.id === found.doc.userId);
+      if (!found.doc.isPublic && !isOwner) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (isOwner && session?.idToken) {
+        updateOwnerTokenForRunners(session.user.id, session.idToken);
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        joinMatchRoom(matchId, ws);
+        void (async () => {
+          try {
+            if (isOwner && session?.idToken && found.doc.status !== "completed" && found.doc.status !== "aborted") {
+              await reconcileMatchIfGameOver(matchId, session.idToken);
+            }
+            const fresh = await findMatchById(matchId, session?.idToken) ?? found;
+            const moves = (await listMatchMoves(matchId, session?.idToken)).map(toMoveDTO);
+            if (ws.readyState === 1) {
+              ws.send(
+                JSON.stringify({
+                  type: "match:state",
+                  match: enrichMatchDTO(toMatchDTO(fresh.doc, session?.user.id)),
+                  moves,
+                  thinking: getThinkingState(matchId)
+                })
+              );
+            }
+          } catch {
+          }
+        })();
+        ws.on("message", (data) => {
+          try {
+            const msg = JSON.parse(String(data));
+            if (msg.type === "ping") {
+              ws.send(JSON.stringify({ type: "pong" }));
+            }
+          } catch {
+          }
+        });
+        ws.on("close", () => {
+          leaveMatchRoom(matchId, ws);
+        });
+        ws.on("error", () => {
+          leaveMatchRoom(matchId, ws);
+        });
+      });
+    } catch {
+      try {
+        socket.destroy();
       } catch {
       }
-    });
-    ws.on("close", () => {
-      leaveMatchRoom(matchId, ws);
-    });
-    ws.on("error", () => {
-      leaveMatchRoom(matchId, ws);
-    });
-  });
+    }
+  })();
 });
 async function mountFrontend() {
   if (!IS_PROD) {
@@ -3841,8 +4559,8 @@ async function mountFrontend() {
     app.use(vite.middlewares);
     app.use("*", async (req, res, next) => {
       try {
-        const templatePath = path2.resolve(process.cwd(), "index.html");
-        const template = fs2.readFileSync(templatePath, "utf-8");
+        const templatePath = path3.resolve(process.cwd(), "index.html");
+        const template = fs3.readFileSync(templatePath, "utf-8");
         const html = await vite.transformIndexHtml(req.originalUrl, template);
         res.status(200).set({ "Content-Type": "text/html" }).end(html);
       } catch (err) {
@@ -3850,16 +4568,18 @@ async function mountFrontend() {
       }
     });
   } else {
-    const distDir = path2.resolve(process.cwd(), "dist");
+    const distDir = path3.resolve(process.cwd(), "dist");
     app.use(express.static(distDir, { index: false }));
     app.get("*", (_req, res) => {
-      res.sendFile(path2.join(distDir, "index.html"));
+      res.sendFile(path3.join(distDir, "index.html"));
     });
   }
 }
 await mountFrontend();
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[RookArena] Server listening on http://0.0.0.0:${PORT} (${IS_PROD ? "production" : "development"})`);
+  console.log(
+    `[RookArena] Server listening on http://0.0.0.0:${PORT} (${IS_PROD ? "production" : "development"}) \u2014 DB: Cloud Firestore`
+  );
 });
 var shutdown = () => {
   stopAllActiveMatches();

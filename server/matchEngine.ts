@@ -5,30 +5,39 @@ import type {
   MatchDTO,
   MatchErrorMeta,
   MatchResult,
+  MatchStatus,
   MoveDTO,
   ServerWsEvent,
   ThinkingState,
 } from '../shared/types.ts';
 import { INITIAL_FEN, PROVIDER_CATALOG } from '../shared/types.ts';
 import { generateId, scrubSecrets } from './crypto.ts';
+import { exchangeFirebaseRefreshToken } from './firebaseAdmin.ts';
 import {
+  FirestoreRepoError,
+  commitMoveAndMatchAtomically,
   findConnectionByIdForUser,
   findMatchById,
-  getDb,
   listMatchMoves,
   resolveConnectionApiKey,
   toMatchDTO,
   toMoveDTO,
-  type MatchRow,
-  type MoveRow,
-} from './db.ts';
+  updateMatchFields,
+  type MatchDoc,
+  type MoveDoc,
+} from './firestoreRepo.ts';
 import { ProviderApiError, classifyProviderError, requestProviderMove } from './providers.ts';
 
 const MAX_MOVE_ATTEMPTS = 3;
 const NETWORK_RETRY_DELAY_MS = 2000;
 const MAX_NETWORK_RETRIES = 1;
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
 interface ActiveRunner {
+  ownerUid: string;
+  idToken: string;
+  idTokenExpiresAtMs: number;
+  refreshToken: string | null;
   paused: boolean;
   aborted: boolean;
   inFlight: boolean;
@@ -37,6 +46,8 @@ interface ActiveRunner {
 }
 
 const runners = new Map<string, ActiveRunner>();
+// Synchronous lock prevents duplicate runner loops even when two /start calls arrive concurrently.
+const startingLocks = new Set<string>();
 const rooms = new Map<string, Set<WebSocket>>();
 
 export function getSpectatorCount(matchId: string): number {
@@ -45,6 +56,110 @@ export function getSpectatorCount(matchId: string): number {
 
 export function getThinkingState(matchId: string): ThinkingState | null {
   return runners.get(matchId)?.thinking ?? null;
+}
+
+export function hasActiveRunner(matchId: string): boolean {
+  const runner = runners.get(matchId);
+  return Boolean(runner && !runner.paused && !runner.aborted);
+}
+
+/** Reads JWT exp claim without signature validation (used solely to schedule proactive refresh). */
+function getJwtExpiryMs(token: string): number {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return Date.now() + 50 * 60 * 1000;
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(payloadJson) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {
+    // Non-JWT test token or malformed payload; default to 50 min window
+  }
+  return Date.now() + 50 * 60 * 1000;
+}
+
+function wipeRunnerTokens(runner: ActiveRunner): void {
+  runner.refreshToken = null;
+}
+
+/**
+ * Refreshes the verified Firebase ID token (and optional in-memory refresh token) used
+ * by any active background AI-vs-AI matches owned by `uid`, keeping matches alive
+ * seamlessly both when the browser tab is open AND after it is closed.
+ */
+export function updateOwnerTokenForRunners(
+  uid: string,
+  idToken: string,
+  refreshToken?: string | null,
+): void {
+  if (!uid || !idToken) return;
+  const expiresAtMs = getJwtExpiryMs(idToken);
+  for (const runner of runners.values()) {
+    if (runner.ownerUid === uid && !runner.paused && !runner.aborted) {
+      runner.idToken = idToken;
+      runner.idTokenExpiresAtMs = expiresAtMs;
+      if (refreshToken && refreshToken.length >= 20) {
+        runner.refreshToken = refreshToken;
+      }
+    }
+  }
+}
+
+/** Clears in-memory refresh tokens for a user when they explicitly click Sign Out. */
+export function clearOwnerRefreshTokens(uid: string): void {
+  if (!uid) return;
+  for (const runner of runners.values()) {
+    if (runner.ownerUid === uid) {
+      wipeRunnerTokens(runner);
+    }
+  }
+}
+
+function isUnauthenticatedError(err: unknown): boolean {
+  return (
+    err instanceof FirestoreRepoError &&
+    (err.httpStatus === 401 || err.code === 'UNAUTHENTICATED')
+  );
+}
+
+async function ensureFreshRunnerToken(
+  runner: ActiveRunner,
+  forceRefresh = false,
+): Promise<boolean> {
+  const needsRefresh =
+    forceRefresh || runner.idTokenExpiresAtMs - Date.now() <= TOKEN_REFRESH_BUFFER_MS;
+  if (!needsRefresh) return true;
+  if (!runner.refreshToken) return !forceRefresh;
+
+  try {
+    const refreshed = await exchangeFirebaseRefreshToken(runner.refreshToken, runner.ownerUid);
+    runner.idToken = refreshed.idToken;
+    runner.refreshToken = refreshed.refreshToken;
+    runner.idTokenExpiresAtMs = refreshed.expiresAtMs;
+    return true;
+  } catch {
+    wipeRunnerTokens(runner);
+    return false;
+  }
+}
+
+async function withRunnerAuth<T>(
+  runner: ActiveRunner,
+  op: (idToken: string) => Promise<T>,
+): Promise<T> {
+  await ensureFreshRunnerToken(runner, false);
+  try {
+    return await op(runner.idToken);
+  } catch (err) {
+    if (isUnauthenticatedError(err) && runner.refreshToken) {
+      const ok = await ensureFreshRunnerToken(runner, true);
+      if (ok) {
+        return await op(runner.idToken);
+      }
+    }
+    throw err;
+  }
 }
 
 export function joinMatchRoom(matchId: string, ws: WebSocket): void {
@@ -87,6 +202,7 @@ export function enrichMatchDTO(match: MatchDTO): MatchDTO {
   return {
     ...match,
     spectatorCount: getSpectatorCount(match.id),
+    runnerActive: hasActiveRunner(match.id),
   };
 }
 
@@ -181,11 +297,11 @@ export function validateAndNormalizeMove(
   return null;
 }
 
-export function rebuildChessForMatch(matchRow: MatchRow, moveRows: MoveRow[]): Chess {
-  if (moveRows.length === 0) {
-    if (matchRow.current_fen && matchRow.current_fen !== INITIAL_FEN) {
+export function rebuildChessForMatch(matchDoc: MatchDoc, moveDocs: MoveDoc[]): Chess {
+  if (moveDocs.length === 0) {
+    if (matchDoc.currentFen && matchDoc.currentFen !== INITIAL_FEN) {
       try {
-        return new Chess(matchRow.current_fen);
+        return new Chess(matchDoc.currentFen);
       } catch {
         return new Chess();
       }
@@ -193,12 +309,12 @@ export function rebuildChessForMatch(matchRow: MatchRow, moveRows: MoveRow[]): C
     return new Chess();
   }
   const chess = new Chess();
-  for (const mv of moveRows) {
+  for (const mv of moveDocs) {
     try {
       chess.move(mv.san);
     } catch {
       // Fallback if historical PGN state diverges
-      chess.load(mv.fen_after);
+      chess.load(mv.fenAfter);
     }
   }
   return chess;
@@ -241,39 +357,6 @@ export function determineGameEnd(
   return null;
 }
 
-export function reconcileMatchIfGameOver(matchId: string): MatchDTO | null {
-  const db = getDb();
-  const row = findMatchById(db, matchId);
-  if (!row || row.status === 'completed' || row.status === 'aborted') {
-    return null;
-  }
-  const moveRows = listMatchMoves(db, matchId);
-  const chess = rebuildChessForMatch(row, moveRows);
-  const effectivePlies = moveRows.length > 0 ? moveRows.length : row.move_count;
-  const gameEnd = determineGameEnd(chess, row.max_plies, effectivePlies);
-  if (!gameEnd) {
-    return null;
-  }
-
-  const runner = runners.get(matchId);
-  if (runner) {
-    runner.paused = true;
-    runner.thinking = null;
-  }
-
-  const done = updateMatchStatusInDb(matchId, {
-    status: 'completed',
-    result: gameEnd.result,
-    resultReason: gameEnd.reason,
-    completedAt: row.completed_at ?? new Date().toISOString(),
-    errorMessage: null,
-    errorMeta: null,
-  });
-  broadcast(matchId, { type: 'match:thinking', thinking: null });
-  broadcast(matchId, { type: 'match:status', match: done });
-  return done;
-}
-
 function sleep(ms: number, shouldStop: () => boolean): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
@@ -289,10 +372,10 @@ function sleep(ms: number, shouldStop: () => boolean): Promise<void> {
   });
 }
 
-function updateMatchStatusInDb(
+async function updateMatchStatusInDb(
   matchId: string,
   fields: {
-    status: string;
+    status: MatchStatus;
     errorMessage?: string | null;
     errorMeta?: MatchErrorMeta | null;
     result?: MatchResult;
@@ -300,36 +383,68 @@ function updateMatchStatusInDb(
     startedAt?: string | null;
     completedAt?: string | null;
   },
-): MatchDTO {
-  const db = getDb();
-  const now = new Date().toISOString();
-  const existing = findMatchById(db, matchId);
-  if (!existing) {
-    throw new Error('Match not found.');
+  idToken: string,
+  expectedUpdateTime?: string,
+): Promise<MatchDTO> {
+  const patch: Parameters<typeof updateMatchFields>[1] = {
+    status: fields.status,
+    errorMessage: fields.errorMessage ?? null,
+    errorMeta: fields.errorMeta ?? null,
+  };
+  if (fields.result !== undefined) patch.result = fields.result;
+  if (fields.resultReason !== undefined) patch.resultReason = fields.resultReason;
+  if (fields.startedAt !== undefined) patch.startedAt = fields.startedAt;
+  if (fields.completedAt !== undefined) patch.completedAt = fields.completedAt;
+
+  const updated = await updateMatchFields(matchId, patch, idToken, {
+    expectedUpdateTime,
+  });
+  return enrichMatchDTO(toMatchDTO(updated.doc));
+}
+
+export async function reconcileMatchIfGameOver(
+  matchId: string,
+  idToken?: string | null,
+): Promise<MatchDTO | null> {
+  const existing = await findMatchById(matchId, idToken);
+  if (!existing || existing.doc.status === 'completed' || existing.doc.status === 'aborted') {
+    return null;
   }
-  db.prepare(
-    `UPDATE matches
-     SET status = ?,
-         error_message = ?,
-         error_meta_json = ?,
-         result = COALESCE(?, result),
-         result_reason = COALESCE(?, result_reason),
-         started_at = COALESCE(?, started_at),
-         completed_at = COALESCE(?, completed_at),
-         updated_at = ?
-     WHERE id = ?`,
-  ).run(
-    fields.status,
-    fields.errorMessage ?? null,
-    fields.errorMeta ? JSON.stringify(fields.errorMeta) : null,
-    fields.result ?? null,
-    fields.resultReason ?? null,
-    fields.startedAt ?? null,
-    fields.completedAt ?? null,
-    now,
+  // Only the authenticated owner can commit a reconciled terminal status to Firestore.
+  if (!idToken) {
+    return null;
+  }
+  const moveDocs = await listMatchMoves(matchId, idToken);
+  const chess = rebuildChessForMatch(existing.doc, moveDocs);
+  const effectivePlies = moveDocs.length > 0 ? moveDocs.length : existing.doc.moveCount;
+  const gameEnd = determineGameEnd(chess, existing.doc.maxPlies, effectivePlies);
+  if (!gameEnd) {
+    return null;
+  }
+
+  const runner = runners.get(matchId);
+  if (runner) {
+    runner.paused = true;
+    runner.thinking = null;
+    wipeRunnerTokens(runner);
+  }
+
+  const done = await updateMatchStatusInDb(
     matchId,
+    {
+      status: 'completed',
+      result: gameEnd.result,
+      resultReason: gameEnd.reason,
+      completedAt: existing.doc.completedAt ?? new Date().toISOString(),
+      errorMessage: null,
+      errorMeta: null,
+    },
+    idToken,
+    existing.updateTime,
   );
-  return enrichMatchDTO(toMatchDTO(findMatchById(db, matchId)!));
+  broadcast(matchId, { type: 'match:thinking', thinking: null });
+  broadcast(matchId, { type: 'match:status', match: done });
+  return done;
 }
 
 function buildErrorMetaFromError(
@@ -354,18 +469,23 @@ function buildErrorMetaFromError(
     color,
     provider: apiError.provider,
     model: apiError.model,
-    quotaLimit: apiError.quotaLimit,
-    retryAfterMs: apiError.retryAfterMs,
-    retryAt: apiError.retryAt,
-    isDailyQuota: apiError.isDailyQuota,
+    quotaLimit: apiError.quotaLimit ?? null,
+    retryAfterMs:
+      typeof apiError.retryAfterMs === 'number' && Number.isFinite(apiError.retryAfterMs)
+        ? Math.max(0, Math.round(apiError.retryAfterMs))
+        : null,
+    retryAt: apiError.retryAt ?? null,
+    isDailyQuota: Boolean(apiError.isDailyQuota),
   };
   return { error: apiError, meta };
 }
 
-function promoteFallbackForSide(
-  matchRow: MatchRow,
+async function promoteFallbackForSide(
+  matchDoc: MatchDoc,
   color: 'w' | 'b',
-):
+  runner: ActiveRunner,
+  expectedUpdateTime?: string,
+): Promise<
   | {
       promoted: true;
       fromProvider: AIProvider;
@@ -374,18 +494,18 @@ function promoteFallbackForSide(
       toModel: string;
       updatedMatch: MatchDTO;
     }
-  | { promoted: false; reason: string } {
-  const db = getDb();
+  | { promoted: false; reason: string }
+> {
   const isWhite = color === 'w';
-  const currentConnId = isWhite ? matchRow.white_connection_id : matchRow.black_connection_id;
-  const currentProvider = isWhite ? matchRow.white_provider : matchRow.black_provider;
-  const currentModel = isWhite ? matchRow.white_model : matchRow.black_model;
+  const currentConnId = isWhite ? matchDoc.whiteConnectionId : matchDoc.blackConnectionId;
+  const currentProvider = isWhite ? matchDoc.whiteProvider : matchDoc.blackProvider;
+  const currentModel = isWhite ? matchDoc.whiteModel : matchDoc.blackModel;
 
   const fbConnId = isWhite
-    ? matchRow.white_fallback_connection_id
-    : matchRow.black_fallback_connection_id;
-  const fbProvider = isWhite ? matchRow.white_fallback_provider : matchRow.black_fallback_provider;
-  const fbModel = isWhite ? matchRow.white_fallback_model : matchRow.black_fallback_model;
+    ? matchDoc.whiteFallbackConnectionId
+    : matchDoc.blackFallbackConnectionId;
+  const fbProvider = isWhite ? matchDoc.whiteFallbackProvider : matchDoc.blackFallbackProvider;
+  const fbModel = isWhite ? matchDoc.whiteFallbackModel : matchDoc.blackFallbackModel;
 
   if (!fbConnId || !fbModel) {
     return { promoted: false, reason: 'No fallback configured.' };
@@ -394,7 +514,9 @@ function promoteFallbackForSide(
     return { promoted: false, reason: 'Fallback matches the active model.' };
   }
 
-  const fbConn = findConnectionByIdForUser(db, fbConnId, matchRow.user_id);
+  const fbConn = await withRunnerAuth(runner, (tok) =>
+    findConnectionByIdForUser(matchDoc.userId, fbConnId, tok),
+  );
   if (!fbConn) {
     return { promoted: false, reason: 'Configured fallback connection is no longer available.' };
   }
@@ -408,158 +530,228 @@ function promoteFallbackForSide(
     };
   }
 
-  const now = new Date().toISOString();
   // Promote fallback to active player and clear fallback slot so we cannot bounce infinitely.
-  // Board position (current_fen, pgn, turn, move_count) and moves history remain untouched.
-  if (isWhite) {
-    db.prepare(
-      `UPDATE matches
-       SET white_connection_id = ?,
-           white_provider = ?,
-           white_model = ?,
-           white_label = ?,
-           white_fallback_connection_id = NULL,
-           white_fallback_provider = NULL,
-           white_fallback_model = NULL,
-           white_fallback_label = NULL,
-           error_message = NULL,
-           error_meta_json = NULL,
-           updated_at = ?
-       WHERE id = ?`,
-    ).run(fbConn.id, fbConn.provider, fbModel, fbConn.label, now, matchRow.id);
-  } else {
-    db.prepare(
-      `UPDATE matches
-       SET black_connection_id = ?,
-           black_provider = ?,
-           black_model = ?,
-           black_label = ?,
-           black_fallback_connection_id = NULL,
-           black_fallback_provider = NULL,
-           black_fallback_model = NULL,
-           black_fallback_label = NULL,
-           error_message = NULL,
-           error_meta_json = NULL,
-           updated_at = ?
-       WHERE id = ?`,
-    ).run(fbConn.id, fbConn.provider, fbModel, fbConn.label, now, matchRow.id);
-  }
+  // Board position (currentFen, pgn, turn, moveCount) and moves history remain untouched.
+  const patch: Parameters<typeof updateMatchFields>[1] = isWhite
+    ? {
+        whiteConnectionId: fbConn.id,
+        whiteProvider: fbConn.provider,
+        whiteModel: fbModel,
+        whiteLabel: fbConn.label,
+        whiteFallbackConnectionId: null,
+        whiteFallbackProvider: null,
+        whiteFallbackModel: null,
+        whiteFallbackLabel: null,
+        errorMessage: null,
+        errorMeta: null,
+      }
+    : {
+        blackConnectionId: fbConn.id,
+        blackProvider: fbConn.provider,
+        blackModel: fbModel,
+        blackLabel: fbConn.label,
+        blackFallbackConnectionId: null,
+        blackFallbackProvider: null,
+        blackFallbackModel: null,
+        blackFallbackLabel: null,
+        errorMessage: null,
+        errorMeta: null,
+      };
 
-  const updatedMatch = enrichMatchDTO(toMatchDTO(findMatchById(db, matchRow.id)!));
+  const updated = await withRunnerAuth(runner, (tok) =>
+    updateMatchFields(matchDoc.id, patch, tok, { expectedUpdateTime }),
+  );
   return {
     promoted: true,
     fromProvider: currentProvider,
     fromModel: currentModel,
     toProvider: fbProvider ?? fbConn.provider,
     toModel: fbModel,
-    updatedMatch,
+    updatedMatch: enrichMatchDTO(toMatchDTO(updated.doc)),
   };
 }
 
-export function startOrResumeMatch(matchId: string): MatchDTO {
-  const db = getDb();
-  const row = findMatchById(db, matchId);
-  if (!row) throw new Error('Match not found.');
-  if (row.status === 'completed' || row.status === 'aborted') {
-    throw new Error(`Match is already ${row.status} and cannot be resumed.`);
+export async function startOrResumeMatch(
+  matchId: string,
+  idToken: string,
+  refreshToken?: string | null,
+): Promise<MatchDTO> {
+  // Synchronous single-runner lock prevents duplicate loops during concurrent /start calls.
+  if (startingLocks.has(matchId)) {
+    const current = await findMatchById(matchId, idToken);
+    if (!current) throw new Error('Match not found.');
+    return enrichMatchDTO(toMatchDTO(current.doc));
   }
 
-  // Synchronously verify the board is not already at checkmate/stalemate/draw/max-plies
-  // before flipping status to running or calling any AI provider.
-  const finalized = reconcileMatchIfGameOver(matchId);
-  if (finalized) {
-    return finalized;
-  }
-
-  if (!row.white_connection_id || !row.black_connection_id) {
-    throw new Error('Both AI provider connections must still exist to run this match.');
-  }
-
-  // Prevent duplicate runner loops or concurrent requests for the same match
-  const existingRunner = runners.get(matchId);
-  if (existingRunner && existingRunner.promise && !existingRunner.paused && !existingRunner.aborted) {
-    return enrichMatchDTO(toMatchDTO(row));
-  }
-
-  const runner: ActiveRunner = {
-    paused: false,
-    aborted: false,
-    inFlight: false,
-    thinking: null,
-    promise: null,
-  };
-  runners.set(matchId, runner);
-
-  const startedAt = row.started_at || new Date().toISOString();
-  const updated = updateMatchStatusInDb(matchId, {
-    status: 'running',
-    errorMessage: null,
-    errorMeta: null,
-    startedAt,
-  });
-  broadcast(matchId, { type: 'match:status', match: updated });
-
-  runner.promise = runMatchLoop(matchId, runner).finally(() => {
-    runner.inFlight = false;
-    runner.thinking = null;
-    if (runners.get(matchId) === runner) {
-      broadcast(matchId, { type: 'match:thinking', thinking: null });
-      runners.delete(matchId);
+  const preExisting = runners.get(matchId);
+  if (preExisting && preExisting.promise && !preExisting.paused && !preExisting.aborted) {
+    preExisting.idToken = idToken;
+    preExisting.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+    if (refreshToken && refreshToken.length >= 20) {
+      preExisting.refreshToken = refreshToken;
     }
-  });
+    const current = await findMatchById(matchId, idToken);
+    if (!current) throw new Error('Match not found.');
+    return enrichMatchDTO(toMatchDTO(current.doc));
+  }
 
-  return updated;
+  startingLocks.add(matchId);
+  try {
+    const found = await findMatchById(matchId, idToken);
+    if (!found) throw new Error('Match not found.');
+    const doc = found.doc;
+    if (doc.status === 'completed' || doc.status === 'aborted') {
+      throw new Error(`Match is already ${doc.status} and cannot be resumed.`);
+    }
+
+    // Synchronously verify the board is not already at checkmate/stalemate/draw/max-plies
+    // before flipping status to running or calling any AI provider.
+    const finalized = await reconcileMatchIfGameOver(matchId, idToken);
+    if (finalized) {
+      return finalized;
+    }
+
+    if (!doc.whiteConnectionId || !doc.blackConnectionId) {
+      throw new Error('Both AI provider connections must still exist to run this match.');
+    }
+
+    // Re-check after awaits just in case another runner state settled
+    const existingRunner = runners.get(matchId);
+    if (existingRunner && existingRunner.promise && !existingRunner.paused && !existingRunner.aborted) {
+      existingRunner.idToken = idToken;
+      existingRunner.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+      if (refreshToken && refreshToken.length >= 20) {
+        existingRunner.refreshToken = refreshToken;
+      }
+      return enrichMatchDTO(toMatchDTO(doc));
+    }
+
+    const runner: ActiveRunner = {
+      ownerUid: doc.userId,
+      idToken,
+      idTokenExpiresAtMs: getJwtExpiryMs(idToken),
+      refreshToken: refreshToken && refreshToken.length >= 20 ? refreshToken : null,
+      paused: false,
+      aborted: false,
+      inFlight: false,
+      thinking: null,
+      promise: null,
+    };
+    runners.set(matchId, runner);
+
+    const startedAt = doc.startedAt || new Date().toISOString();
+    let updated: MatchDTO;
+    try {
+      updated = await updateMatchStatusInDb(
+        matchId,
+        {
+          status: 'running',
+          errorMessage: null,
+          errorMeta: null,
+          startedAt,
+        },
+        idToken,
+        found.updateTime,
+      );
+    } catch (err) {
+      wipeRunnerTokens(runner);
+      if (runners.get(matchId) === runner) {
+        runners.delete(matchId);
+      }
+      throw err;
+    }
+    broadcast(matchId, { type: 'match:status', match: updated });
+
+    runner.promise = runMatchLoop(matchId, runner)
+      .catch((err) => {
+        if (isUnauthenticatedError(err)) {
+          broadcast(matchId, {
+            type: 'match:error',
+            message:
+              'Your match session could not be refreshed automatically. Your latest move is safely saved in Cloud Firestore — reopen the match and click Resume Match.',
+            errorMeta: null,
+            match: { ...updated, runnerActive: false },
+          });
+        }
+        // Avoid unhandled rejection for transient loop termination
+      })
+      .finally(() => {
+        runner.inFlight = false;
+        runner.thinking = null;
+        wipeRunnerTokens(runner);
+        if (runners.get(matchId) === runner) {
+          broadcast(matchId, { type: 'match:thinking', thinking: null });
+          runners.delete(matchId);
+        }
+      });
+
+    return updated;
+  } finally {
+    startingLocks.delete(matchId);
+  }
 }
 
-export function pauseMatch(matchId: string): MatchDTO {
-  const db = getDb();
-  const existing = findMatchById(db, matchId);
+export async function pauseMatch(matchId: string, idToken: string): Promise<MatchDTO> {
+  const existing = await findMatchById(matchId, idToken);
   if (!existing) {
     throw new Error('Match not found.');
   }
   // Never overwrite a completed or aborted match back to paused
-  if (existing.status === 'completed' || existing.status === 'aborted') {
-    return enrichMatchDTO(toMatchDTO(existing));
+  if (existing.doc.status === 'completed' || existing.doc.status === 'aborted') {
+    return enrichMatchDTO(toMatchDTO(existing.doc));
   }
   const runner = runners.get(matchId);
   if (runner) {
     runner.paused = true;
     runner.thinking = null;
+    runner.idToken = idToken;
+    runner.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+    wipeRunnerTokens(runner);
   }
-  const updated = updateMatchStatusInDb(matchId, {
-    status: 'paused',
-    errorMessage: null,
-    errorMeta: null,
-  });
+  const updated = await updateMatchStatusInDb(
+    matchId,
+    {
+      status: 'paused',
+      errorMessage: null,
+      errorMeta: null,
+    },
+    idToken,
+  );
   broadcast(matchId, { type: 'match:thinking', thinking: null });
   broadcast(matchId, { type: 'match:status', match: updated });
   return updated;
 }
 
-export function abortMatch(matchId: string): MatchDTO {
-  const db = getDb();
-  const existing = findMatchById(db, matchId);
+export async function abortMatch(matchId: string, idToken: string): Promise<MatchDTO> {
+  const existing = await findMatchById(matchId, idToken);
   if (!existing) {
     throw new Error('Match not found.');
   }
   // Preserve final result & status if game already finished by checkmate/draw
-  if (existing.status === 'completed' || existing.status === 'aborted') {
-    return enrichMatchDTO(toMatchDTO(existing));
+  if (existing.doc.status === 'completed' || existing.doc.status === 'aborted') {
+    return enrichMatchDTO(toMatchDTO(existing.doc));
   }
   const runner = runners.get(matchId);
   if (runner) {
     runner.aborted = true;
     runner.thinking = null;
+    runner.idToken = idToken;
+    runner.idTokenExpiresAtMs = getJwtExpiryMs(idToken);
+    wipeRunnerTokens(runner);
   }
   const now = new Date().toISOString();
-  const updated = updateMatchStatusInDb(matchId, {
-    status: 'aborted',
-    result: null,
-    resultReason: 'Match ended by host.',
-    completedAt: now,
-    errorMessage: null,
-    errorMeta: null,
-  });
+  const updated = await updateMatchStatusInDb(
+    matchId,
+    {
+      status: 'aborted',
+      result: null,
+      resultReason: 'Match ended by host.',
+      completedAt: now,
+      errorMessage: null,
+      errorMeta: null,
+    },
+    idToken,
+  );
   broadcast(matchId, { type: 'match:thinking', thinking: null });
   broadcast(matchId, { type: 'match:status', match: updated });
   return updated;
@@ -568,42 +760,57 @@ export function abortMatch(matchId: string): MatchDTO {
 export function stopAllActiveMatches(): void {
   for (const runner of runners.values()) {
     runner.paused = true;
+    wipeRunnerTokens(runner);
+  }
+}
+
+export async function waitForMatchRunner(matchId: string): Promise<void> {
+  const runner = runners.get(matchId);
+  if (runner?.promise) {
+    await runner.promise;
   }
 }
 
 async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void> {
-  const db = getDb();
   const fallbackUsedByPly = new Map<
     string,
     { fromProvider: AIProvider; fromModel: string; toProvider: AIProvider; toModel: string }
   >();
 
   while (!runner.paused && !runner.aborted && runners.get(matchId) === runner) {
-    const matchRow = findMatchById(db, matchId);
-    if (!matchRow || matchRow.status !== 'running') {
+    const matchWithMeta = await withRunnerAuth(runner, (tok) => findMatchById(matchId, tok));
+    if (!matchWithMeta || matchWithMeta.doc.status !== 'running') {
       return;
     }
+    const matchDoc = matchWithMeta.doc;
 
     // Rebuild authoritative Chess instance including move history for threefold repetition detection
-    const moveRows = listMatchMoves(db, matchId);
-    const chess = rebuildChessForMatch(matchRow, moveRows);
-    const effectivePlies = moveRows.length > 0 ? moveRows.length : matchRow.move_count;
+    const moveDocs = await withRunnerAuth(runner, (tok) => listMatchMoves(matchId, tok));
+    const chess = rebuildChessForMatch(matchDoc, moveDocs);
+    const effectivePlies = moveDocs.length > 0 ? moveDocs.length : matchDoc.moveCount;
 
     // Check if the game has already ended before requesting any AI move
-    const gameEnd = determineGameEnd(chess, matchRow.max_plies, effectivePlies);
+    const gameEnd = determineGameEnd(chess, matchDoc.maxPlies, effectivePlies);
     if (gameEnd || chess.isGameOver() || chess.moves().length === 0) {
       const finalEnd = gameEnd ?? {
         result: '1/2-1/2' as MatchResult,
         reason: 'Draw by chess rules.',
       };
-      const done = updateMatchStatusInDb(matchId, {
-        status: 'completed',
-        result: finalEnd.result,
-        resultReason: finalEnd.reason,
-        completedAt: new Date().toISOString(),
-        errorMessage: null,
-        errorMeta: null,
-      });
+      const done = await withRunnerAuth(runner, (tok) =>
+        updateMatchStatusInDb(
+          matchId,
+          {
+            status: 'completed',
+            result: finalEnd.result,
+            resultReason: finalEnd.reason,
+            completedAt: new Date().toISOString(),
+            errorMessage: null,
+            errorMeta: null,
+          },
+          tok,
+          matchWithMeta.updateTime,
+        ),
+      );
       runner.paused = true;
       runner.thinking = null;
       broadcast(matchId, { type: 'match:thinking', thinking: null });
@@ -612,28 +819,34 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
     }
 
     const color = chess.turn();
-    const plyKey = `${moveRows.length}:${color}`;
-    const connectionId = color === 'w' ? matchRow.white_connection_id : matchRow.black_connection_id;
-    const provider = color === 'w' ? matchRow.white_provider : matchRow.black_provider;
-    const model = color === 'w' ? matchRow.white_model : matchRow.black_model;
-    const label = color === 'w' ? matchRow.white_label : matchRow.black_label;
+    const plyKey = `${moveDocs.length}:${color}`;
+    const connectionId = color === 'w' ? matchDoc.whiteConnectionId : matchDoc.blackConnectionId;
+    const provider = color === 'w' ? matchDoc.whiteProvider : matchDoc.blackProvider;
+    const model = color === 'w' ? matchDoc.whiteModel : matchDoc.blackModel;
+    const label = color === 'w' ? matchDoc.whiteLabel : matchDoc.blackLabel;
     const sideName = color === 'w' ? 'White' : 'Black';
 
     if (!connectionId) {
-      const errored = updateMatchStatusInDb(matchId, {
-        status: 'error',
-        errorMessage: `${sideName} AI provider connection was removed.`,
-        errorMeta: {
-          kind: 'auth',
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false,
-        },
-      });
+      const errored = await withRunnerAuth(runner, (tok) =>
+        updateMatchStatusInDb(
+          matchId,
+          {
+            status: 'error',
+            errorMessage: `${sideName} AI provider connection was removed.`,
+            errorMeta: {
+              kind: 'auth',
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false,
+            },
+          },
+          tok,
+        ),
+      );
       broadcast(matchId, {
         type: 'match:error',
         message: errored.errorMessage!,
@@ -644,22 +857,30 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
     }
 
     // Verify ownership strictly before decrypting
-    const connRow = findConnectionByIdForUser(db, connectionId, matchRow.user_id);
-    if (!connRow) {
-      const errored = updateMatchStatusInDb(matchId, {
-        status: 'error',
-        errorMessage: `${sideName} provider connection is unavailable for this account.`,
-        errorMeta: {
-          kind: 'auth',
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false,
-        },
-      });
+    const connDoc = await withRunnerAuth(runner, (tok) =>
+      findConnectionByIdForUser(matchDoc.userId, connectionId, tok),
+    );
+    if (!connDoc) {
+      const errored = await withRunnerAuth(runner, (tok) =>
+        updateMatchStatusInDb(
+          matchId,
+          {
+            status: 'error',
+            errorMessage: `${sideName} provider connection is unavailable for this account.`,
+            errorMeta: {
+              kind: 'auth',
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false,
+            },
+          },
+          tok,
+        ),
+      );
       broadcast(matchId, {
         type: 'match:error',
         message: errored.errorMessage!,
@@ -671,23 +892,29 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
 
     let apiKey: string;
     try {
-      apiKey = resolveConnectionApiKey(connRow);
+      apiKey = resolveConnectionApiKey(connDoc);
     } catch {
-      const errored = updateMatchStatusInDb(matchId, {
-        status: 'error',
-        errorMessage:
-          'Could not decrypt the stored API key. If the server restarted without ENCRYPTION_KEY set, re-save the key in Providers.',
-        errorMeta: {
-          kind: 'auth',
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false,
-        },
-      });
+      const errored = await withRunnerAuth(runner, (tok) =>
+        updateMatchStatusInDb(
+          matchId,
+          {
+            status: 'error',
+            errorMessage:
+              'Could not decrypt the stored API key. If the server restarted without ENCRYPTION_KEY set, re-save the key in Providers.',
+            errorMeta: {
+              kind: 'auth',
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false,
+            },
+          },
+          tok,
+        ),
+      );
       broadcast(matchId, {
         type: 'match:error',
         message: errored.errorMessage!,
@@ -734,17 +961,17 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
           pgn: chess.pgn(),
           legalMoves,
           inCheck: chess.inCheck(),
-          ply: moveRows.length,
+          ply: moveDocs.length,
           lastErrorFeedback,
-          baseUrl: connRow.base_url ?? null,
-          customLabel: connRow.label,
+          baseUrl: connDoc.baseUrl ?? null,
+          customLabel: connDoc.label,
         });
         totalLatencyMs += proposal.latencyMs;
 
         if (runner.paused || runner.aborted || runners.get(matchId) !== runner) return;
 
         // Validate against a clone first so we never mutate the authoritative board on invalid moves
-        const sandbox = rebuildChessForMatch(matchRow, moveRows);
+        const sandbox = rebuildChessForMatch(matchDoc, moveDocs);
         const validated = validateAndNormalizeMove(sandbox, proposal.move);
         if (validated) {
           acceptedMove = validated;
@@ -797,7 +1024,12 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
           isNetworkError;
 
         if (isQuotaOrRateLimit && !fallbackUsedByPly.has(plyKey)) {
-          const promoted = promoteFallbackForSide(matchRow, color);
+          const promoted = await promoteFallbackForSide(
+            matchDoc,
+            color,
+            runner,
+            matchWithMeta.updateTime,
+          );
           if (promoted.promoted) {
             fallbackUsedByPly.set(plyKey, {
               fromProvider: promoted.fromProvider,
@@ -835,11 +1067,17 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
           const finalMessage = priorFallback
             ? `${cleanMsg} (Automatic fallback from ${priorFallback.fromModel} also hit an error.)`
             : cleanMsg;
-          const errored = updateMatchStatusInDb(matchId, {
-            status: 'error',
-            errorMessage: finalMessage,
-            errorMeta: meta,
-          });
+          const errored = await withRunnerAuth(runner, (tok) =>
+            updateMatchStatusInDb(
+              matchId,
+              {
+                status: 'error',
+                errorMessage: finalMessage,
+                errorMeta: meta,
+              },
+              tok,
+            ),
+          );
           runner.thinking = null;
           runner.inFlight = false;
           broadcast(matchId, { type: 'match:thinking', thinking: null });
@@ -868,20 +1106,26 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
 
     if (!acceptedMove) {
       const errMsg = `${sideName} (${model}) failed to produce a legal move after ${MAX_MOVE_ATTEMPTS} attempts. Last reason: ${lastErrorFeedback ?? 'unknown error'}`;
-      const errored = updateMatchStatusInDb(matchId, {
-        status: 'error',
-        errorMessage: errMsg,
-        errorMeta: {
-          kind: 'invalid_response',
-          color,
-          provider,
-          model,
-          quotaLimit: null,
-          retryAfterMs: null,
-          retryAt: null,
-          isDailyQuota: false,
-        },
-      });
+      const errored = await withRunnerAuth(runner, (tok) =>
+        updateMatchStatusInDb(
+          matchId,
+          {
+            status: 'error',
+            errorMessage: errMsg,
+            errorMeta: {
+              kind: 'invalid_response',
+              color,
+              provider,
+              model,
+              quotaLimit: null,
+              retryAfterMs: null,
+              retryAt: null,
+              isDailyQuota: false,
+            },
+          },
+          tok,
+        ),
+      );
       broadcast(matchId, {
         type: 'match:error',
         message: errMsg,
@@ -891,71 +1135,65 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
       return;
     }
 
-    // Persist move and updated match atomically in a transaction
-    const now = new Date().toISOString();
-    const nextPly = moveRows.length + 1;
+    // Persist move and updated match atomically in a single Firestore commit
+    const nextPly = moveDocs.length + 1;
     const moveId = generateId();
-    const endAfterMove = determineGameEnd(chess, matchRow.max_plies, nextPly);
+    const endAfterMove = determineGameEnd(chess, matchDoc.maxPlies, nextPly);
 
-    const commitTx = db.transaction(() => {
-      db.prepare(
-        `INSERT INTO moves (
-          id, match_id, ply, color, san, uci, from_sq, to_sq, promotion,
-          fen_after, provider, model, latency_ms, attempts, rationale, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        moveId,
-        matchId,
-        nextPly,
-        color,
-        acceptedMove!.san,
-        acceptedMove!.uci,
-        acceptedMove!.from,
-        acceptedMove!.to,
-        acceptedMove!.promotion,
-        acceptedMove!.fenAfter,
-        provider,
-        model,
-        totalLatencyMs,
-        attemptsUsed,
-        chosenRationale,
-        now,
+    let committed;
+    try {
+      committed = await withRunnerAuth(runner, (tok) =>
+        commitMoveAndMatchAtomically({
+          matchId,
+          move: {
+            id: moveId,
+            matchId,
+            ply: nextPly,
+            color,
+            san: acceptedMove!.san,
+            uci: acceptedMove!.uci,
+            fromSq: acceptedMove!.from,
+            toSq: acceptedMove!.to,
+            promotion: acceptedMove!.promotion,
+            fenAfter: acceptedMove!.fenAfter,
+            provider,
+            model,
+            latencyMs: totalLatencyMs,
+            attempts: attemptsUsed,
+            rationale: chosenRationale,
+          },
+          matchUpdate: {
+            currentFen: acceptedMove!.fenAfter,
+            pgn: chess.pgn(),
+            turn: chess.turn(),
+            moveCount: nextPly,
+            status: endAfterMove ? 'completed' : 'running',
+            result: endAfterMove ? endAfterMove.result : null,
+            resultReason: endAfterMove ? endAfterMove.reason : null,
+            completedAt: endAfterMove ? new Date().toISOString() : null,
+            errorMessage: null,
+            errorMeta: null,
+          },
+          expectedMatchUpdateTime: matchWithMeta.updateTime,
+          idToken: tok,
+        }),
       );
+    } catch (err) {
+      if (
+        err instanceof FirestoreRepoError &&
+        (err.httpStatus === 409 ||
+          err.code === 'ALREADY_EXISTS' ||
+          err.code === 'FAILED_PRECONDITION' ||
+          err.code === 'ABORTED')
+      ) {
+        // Another concurrent action modified or paused the match; stop cleanly without corrupting board.
+        return;
+      }
+      throw err;
+    }
 
-      db.prepare(
-        `UPDATE matches
-         SET current_fen = ?,
-             pgn = ?,
-             turn = ?,
-             move_count = ?,
-             status = ?,
-             result = ?,
-             result_reason = ?,
-             completed_at = ?,
-             error_message = NULL,
-             error_meta_json = NULL,
-             updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        acceptedMove!.fenAfter,
-        chess.pgn(),
-        chess.turn(),
-        nextPly,
-        endAfterMove ? 'completed' : 'running',
-        endAfterMove ? endAfterMove.result : null,
-        endAfterMove ? endAfterMove.reason : null,
-        endAfterMove ? now : null,
-        now,
-        matchId,
-      );
-    });
-
-    commitTx();
-
-    const updatedRow = findMatchById(db, matchId)!;
-    const moveRow = db.prepare(`SELECT * FROM moves WHERE id = ?`).get(moveId);
-    const matchDto = enrichMatchDTO(toMatchDTO(updatedRow));
-    const moveDto: MoveDTO = toMoveDTO(moveRow as Parameters<typeof toMoveDTO>[0]);
+    const matchDto = enrichMatchDTO(toMatchDTO(committed.match.doc));
+    const moveDto: MoveDTO = toMoveDTO(committed.move);
 
     broadcast(matchId, { type: 'match:move', move: moveDto, match: matchDto });
 
@@ -968,7 +1206,7 @@ async function runMatchLoop(matchId: string, runner: ActiveRunner): Promise<void
     }
 
     await sleep(
-      Math.max(250, matchRow.move_delay_ms),
+      Math.max(250, matchDoc.moveDelayMs),
       () => runner.paused || runner.aborted || runners.get(matchId) !== runner,
     );
   }

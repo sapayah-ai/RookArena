@@ -62,10 +62,20 @@ export function Header({ user, activeRoute, onNavigate, onPrimaryAction }: Heade
                 key={item.label}
                 type="button"
                 onClick={() => handleLinkClick(item.route, item.hash)}
-                className={`relative py-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2E7CF6] rounded-sm ${
+                className={`relative py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2E7CF6] rounded-sm ${
                   isActive ? 'text-white' : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
+                {item.route === 'account' &&
+                  user?.photoURL &&
+                  user.photoURL.startsWith('https://') && (
+                    <img
+                      src={user.photoURL}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="w-4 h-4 rounded-full object-cover border border-[#2A3F66] shrink-0"
+                    />
+                  )}
                 {item.label}
                 {isActive && (
                   <span className="absolute inset-x-0 -bottom-0.5 h-[1.5px] bg-[#2E7CF6]" />

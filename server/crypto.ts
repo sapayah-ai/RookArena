@@ -1,10 +1,5 @@
 import crypto from 'node:crypto';
 
-const SCRYPT_KEYLEN = 64;
-const SCRYPT_COST = 16384;
-const SCRYPT_BLOCK_SIZE = 8;
-const SCRYPT_PARALLEL = 1;
-
 // Derive a 32-byte AES-256-GCM key from ENCRYPTION_KEY env var.
 // If unset in development, generate an ephemeral in-memory key and emit a clear warning.
 let cachedMasterKey: Buffer | null = null;
@@ -26,6 +21,18 @@ export function getMasterKey(): { key: Buffer; ephemeral: boolean } {
     );
   }
   return { key: cachedMasterKey, ephemeral: usingEphemeralKey };
+}
+
+export class EncryptionKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EncryptionKeyError';
+  }
+}
+
+export function resetEncryptionKeyCacheForTests(): void {
+  cachedMasterKey = null;
+  usingEphemeralKey = false;
 }
 
 export function isEncryptionKeyConfigured(): boolean {
@@ -91,45 +98,6 @@ export function scrubSecrets(message: string, knownSecrets: string[] = []): stri
     .replace(/sk-[A-Za-z0-9\-_]{16,}/g, '[REDACTED_API_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9\-_.]+/gi, 'Bearer [REDACTED]');
   return clean.slice(0, 500);
-}
-
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN, {
-    N: SCRYPT_COST,
-    r: SCRYPT_BLOCK_SIZE,
-    p: SCRYPT_PARALLEL,
-  });
-  return `scrypt:${SCRYPT_COST}:${SCRYPT_BLOCK_SIZE}:${SCRYPT_PARALLEL}:${salt}:${derived.toString('hex')}`;
-}
-
-export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 6 || parts[0] !== 'scrypt') {
-    return false;
-  }
-  const n = Number(parts[1]);
-  const r = Number(parts[2]);
-  const p = Number(parts[3]);
-  const salt = parts[4];
-  const expectedHex = parts[5];
-  if (!Number.isFinite(n) || !Number.isFinite(r) || !Number.isFinite(p) || !salt || !expectedHex) {
-    return false;
-  }
-  const derived = crypto.scryptSync(password, salt, expectedHex.length / 2, { N: n, r, p });
-  const expected = Buffer.from(expectedHex, 'hex');
-  if (derived.length !== expected.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(derived, expected);
-}
-
-export function generateOpaqueToken(): string {
-  return crypto.randomBytes(32).toString('base64url');
-}
-
-export function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
 }
 
 export function generateId(): string {

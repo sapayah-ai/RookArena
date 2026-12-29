@@ -8,14 +8,7 @@ import type {
   ThinkingState,
   UserDTO,
 } from '../../shared/types.ts';
-
-// Hold optional Bearer token strictly in memory (never localStorage/sessionStorage).
-// Primary browser session persistence uses the server's HttpOnly cookie.
-let inMemoryToken: string | null = null;
-
-export function setSessionToken(token: string | null): void {
-  inMemoryToken = token;
-}
+import { auth } from './firebase.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -25,14 +18,37 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function getBearerToken(forceRefresh = false): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
+function getRefreshToken(): string | undefined {
+  const rt = auth.currentUser?.refreshToken;
+  return typeof rt === 'string' && rt.length >= 20 ? rt : undefined;
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  config?: { forceTokenRefresh?: boolean; skipAuthHeader?: boolean },
+): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   headers.set('X-Requested-With', 'RookArena');
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+
+  if (!config?.skipAuthHeader && !headers.has('Authorization')) {
+    const token = await getBearerToken(Boolean(config?.forceTokenRefresh));
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
 
   const res = await fetch(path, {
@@ -53,36 +69,29 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  // Auth
+  // Auth (Firebase Google Sign-In only — zero passwords)
+  async syncSession(
+    payload?: { displayName?: string; photoURL?: string | null },
+    forceTokenRefresh = false,
+  ): Promise<{ user: UserDTO; encryptionKeyConfigured: boolean }> {
+    const refreshToken = getRefreshToken();
+    return request(
+      '/api/auth/session',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(payload ?? {}),
+          ...(refreshToken ? { refreshToken } : {}),
+        }),
+      },
+      { forceTokenRefresh },
+    );
+  },
   async me(): Promise<{ user: UserDTO | null; encryptionKeyConfigured: boolean }> {
     return request('/api/auth/me');
   },
-  async register(payload: {
-    email: string;
-    displayName: string;
-    password: string;
-  }): Promise<{ user: UserDTO; token: string }> {
-    const res = await request<{ user: UserDTO; token: string }>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    setSessionToken(res.token);
-    return res;
-  },
-  async login(payload: {
-    email: string;
-    password: string;
-  }): Promise<{ user: UserDTO; token: string }> {
-    const res = await request<{ user: UserDTO; token: string }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    setSessionToken(res.token);
-    return res;
-  },
   async logout(): Promise<void> {
-    await request('/api/auth/logout', { method: 'POST' });
-    setSessionToken(null);
+    await request('/api/auth/logout', { method: 'POST' }, { skipAuthHeader: true });
   },
 
   // Account
@@ -92,16 +101,8 @@ export const api = {
       body: JSON.stringify({ displayName }),
     });
   },
-  async changePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }> {
-    return request('/api/account/password', {
-      method: 'PATCH',
-      body: JSON.stringify({ currentPassword, newPassword }),
-    });
-  },
   async deleteAccount(): Promise<{ ok: boolean }> {
-    const res = await request<{ ok: boolean }>('/api/account', { method: 'DELETE' });
-    setSessionToken(null);
-    return res;
+    return request<{ ok: boolean }>('/api/account', { method: 'DELETE' });
   },
 
   // BYOK Connections
@@ -197,9 +198,13 @@ export const api = {
     maxPlies: number;
     autoStart: boolean;
   }): Promise<MatchDetailDTO> {
+    const refreshToken = payload.autoStart ? getRefreshToken() : undefined;
     return request('/api/matches', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        ...(refreshToken ? { refreshToken } : {}),
+      }),
     });
   },
   async updateMatchPlayers(
@@ -216,16 +221,24 @@ export const api = {
       resume?: boolean;
     },
   ): Promise<{ match: MatchDTO }> {
+    const refreshToken = payload.resume ? getRefreshToken() : undefined;
     return request(`/api/matches/${encodeURIComponent(id)}/players`, {
       method: 'PATCH',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        ...(refreshToken ? { refreshToken } : {}),
+      }),
     });
   },
   async getMatch(id: string): Promise<MatchDetailDTO & { thinking: ThinkingState | null }> {
     return request(`/api/matches/${encodeURIComponent(id)}`);
   },
   async startMatch(id: string): Promise<{ match: MatchDTO }> {
-    return request(`/api/matches/${encodeURIComponent(id)}/start`, { method: 'POST' });
+    const refreshToken = getRefreshToken();
+    return request(`/api/matches/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify(refreshToken ? { refreshToken } : {}),
+    });
   },
   async pauseMatch(id: string): Promise<{ match: MatchDTO }> {
     return request(`/api/matches/${encodeURIComponent(id)}/pause`, { method: 'POST' });

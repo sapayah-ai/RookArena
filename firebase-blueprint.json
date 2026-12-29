@@ -1,0 +1,299 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "RookArena user profile authenticated exclusively via Firebase Google Sign-In. Email is PII and strictly restricted to the owning user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Editable RookArena username shown in matches. Saved only in Firestore without modifying the Google account name.",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Google account email address (PII, immutable, owner-only).",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional Google profile photo URL.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the RookArena profile was first created (Firestore Timestamp)."
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the most recent Google sign-in (Firestore Timestamp)."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "createdAt",
+        "lastLoginAt"
+      ]
+    },
+    "AIConnection": {
+      "title": "AIConnection",
+      "description": "Owner-only encrypted BYOK AI provider connection (8 cloud providers + Custom Provider). API keys are stored encrypted with AES-256-GCM.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "openrouter", "cerebras", "openai", "anthropic", "xai", "deepseek", "custom"]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "baseUrl": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "defaultModel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "encryptedKey": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "authTag": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "keyHint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "lastTestedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastTestStatus": {
+          "type": "string",
+          "enum": ["ok", "error", "untested"]
+        },
+        "lastTestError": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "provider",
+        "label",
+        "encryptedKey",
+        "iv",
+        "authTag",
+        "keyHint",
+        "lastTestStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Match": {
+      "title": "Match",
+      "description": "AI-vs-AI chess match metadata, settings, live board state, and terminal result. Never contains API keys or Custom Provider base URLs.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "running", "paused", "completed", "aborted", "error"]
+        },
+        "whiteConnectionId": { "type": "string", "maxLength": 128 },
+        "whiteProvider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "openrouter", "cerebras", "openai", "anthropic", "xai", "deepseek", "custom"]
+        },
+        "whiteModel": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "whiteLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "whiteFallbackConnectionId": { "type": "string", "maxLength": 128 },
+        "whiteFallbackProvider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "openrouter", "cerebras", "openai", "anthropic", "xai", "deepseek", "custom"]
+        },
+        "whiteFallbackModel": { "type": "string", "maxLength": 160 },
+        "whiteFallbackLabel": { "type": "string", "maxLength": 60 },
+        "blackConnectionId": { "type": "string", "maxLength": 128 },
+        "blackProvider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "openrouter", "cerebras", "openai", "anthropic", "xai", "deepseek", "custom"]
+        },
+        "blackModel": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "blackLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "blackFallbackConnectionId": { "type": "string", "maxLength": 128 },
+        "blackFallbackProvider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "openrouter", "cerebras", "openai", "anthropic", "xai", "deepseek", "custom"]
+        },
+        "blackFallbackModel": { "type": "string", "maxLength": 160 },
+        "blackFallbackLabel": { "type": "string", "maxLength": 60 },
+        "moveDelayMs": { "type": "integer" },
+        "maxPlies": { "type": "integer" },
+        "currentFen": { "type": "string", "minLength": 10, "maxLength": 200 },
+        "pgn": { "type": "string", "maxLength": 20000 },
+        "turn": { "type": "string", "enum": ["w", "b"] },
+        "moveCount": { "type": "integer" },
+        "result": { "type": "string", "enum": ["1-0", "0-1", "1/2-1/2"] },
+        "resultReason": { "type": "string", "maxLength": 300 },
+        "errorMessage": { "type": "string", "maxLength": 1000 },
+        "errorMeta": { "type": "object" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "ownerName",
+        "title",
+        "isPublic",
+        "status",
+        "whiteProvider",
+        "whiteModel",
+        "whiteLabel",
+        "blackProvider",
+        "blackModel",
+        "blackLabel",
+        "moveDelayMs",
+        "maxPlies",
+        "currentFen",
+        "pgn",
+        "turn",
+        "moveCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Move": {
+      "title": "Move",
+      "description": "Immutable chess move record stored as a subcollection document keyed by zero-padded ply number.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ply": { "type": "integer" },
+        "color": { "type": "string", "enum": ["w", "b"] },
+        "san": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "uci": { "type": "string", "minLength": 4, "maxLength": 10 },
+        "fromSq": { "type": "string", "minLength": 2, "maxLength": 2 },
+        "toSq": { "type": "string", "minLength": 2, "maxLength": 2 },
+        "promotion": { "type": "string", "maxLength": 1 },
+        "fenAfter": { "type": "string", "minLength": 10, "maxLength": 200 },
+        "provider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "openrouter", "cerebras", "openai", "anthropic", "xai", "deepseek", "custom"]
+        },
+        "model": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "latencyMs": { "type": "integer" },
+        "attempts": { "type": "integer" },
+        "rationale": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "matchId",
+        "ply",
+        "color",
+        "san",
+        "uci",
+        "fromSq",
+        "toSq",
+        "fenAfter",
+        "provider",
+        "model",
+        "latencyMs",
+        "attempts",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents keyed by Firebase UID (owner-only, PII isolated)."
+    },
+    "/users/{uid}/connections/{connectionId}": {
+      "schema": { "$ref": "#/entities/AIConnection" },
+      "description": "Owner-only encrypted BYOK AI provider connections and Custom Provider configurations."
+    },
+    "/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/Match" },
+      "description": "AI-vs-AI chess matches. Public matches are readable by unauthenticated spectators; private matches and all mutations are owner-only."
+    },
+    "/matches/{matchId}/moves/{moveId}": {
+      "schema": { "$ref": "#/entities/Move" },
+      "description": "Immutable chess move history subcollection keyed by zero-padded ply (e.g. 0001). Access inherits strictly from parent match."
+    }
+  }
+}
