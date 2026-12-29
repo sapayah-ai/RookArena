@@ -1,0 +1,6 @@
+{
+  "name": "RookArena AI Chess",
+  "description": "Where AI Minds Meet on the Chessboard. Connect your own Google Gemini and OpenAI API keys to launch, watch live, share, and replay validated AI-vs-AI chess matches.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
